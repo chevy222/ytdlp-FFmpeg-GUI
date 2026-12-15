@@ -30,7 +30,7 @@ pub async fn probe_hw_encoders(
     .map_err(|e| format!("探测编码器任务异常：{e}"))?
 }
 
-/// 依赖页「下载 / 更新」结果。
+/// 依赖页「下载」结果。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ToolInstallResult {
     /// 该工具当前生效的路径（「下载」成功后前端写回设置输入框）
@@ -41,7 +41,27 @@ pub struct ToolInstallResult {
     pub message: String,
 }
 
-/// 「下载 / 更新」的执行计划。
+/// 依赖页「检查」结果：只读，不下载、不改设置。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolCheckResult {
+    /// dependencies.* 配置键（与前端 data-tool 同名）
+    pub tool: String,
+    /// 显示名（yt-dlp / ffmpeg / …）
+    pub name: String,
+    /// 当前生效路径；未找到为 None
+    pub path: Option<String>,
+    /// 当前这一份的来源：设置路径 / tools\ / 系统 PATH
+    pub source: Option<String>,
+    pub local_version: Option<String>,
+    /// 远端最新版本；查询失败（网络）为 None
+    pub latest_version: Option<String>,
+    /// None = 远端不可查，无法判断
+    pub has_update: Option<bool>,
+    /// 给用户看的一句话结论
+    pub message: String,
+}
+
+/// 「下载」的执行计划。
 enum InstallPlan {
     /// 不需要下载，直接把结论返回前端
     Done(ToolInstallResult),
@@ -81,24 +101,103 @@ pub fn tool_urls(win: tauri::WebviewWindow) -> CmdResult<Vec<ToolUrlInfo>> {
     Ok(out)
 }
 
-/// 依赖页「下载 / 更新」（进度经 `tool:progress` 上报，下载中前端按钮变"取消"）。
-///
-/// - `update=false`（下载）：固定装到 `<exe 同级>\tools\`；已有托管副本就直接返回
-///   （不重复下载）。成功后前端把路径写回设置，之后优先用这份。
-/// - `update=true`（更新）：只更新**当前生效的那一份**——设置里填的路径或 `tools\`
-///   托管副本；当前用的是系统 PATH 里的（不归本程序管）则提示用户自己更新。
-///   更新前先判断有没有新版本：yt-dlp / deno 比 release tag，ffmpeg / ffprobe 比
-///   gyan.dev 的 release-version 与本地版本；版本取不到再回退指纹比对。已是最新就不下载。
+/// 依赖页「检查」：查当前生效的那一份（路径/来源/版本）与远端最新版本，
+/// **只读**——不下载、不写配置。远端查不到（网络）时把原因写进 message。
+#[tauri::command]
+pub async fn check_tool(
+    app: AppHandle,
+    win: tauri::WebviewWindow,
+    tool: String,
+) -> CmdResult<ToolCheckResult> {
+    ensure_main_window(&win)?;
+    let kind = ToolKind::from_config_key(&tool).ok_or_else(|| format!("未知工具键：{tool}"))?;
+    let state = app.state::<AppState>();
+    let resolver = state.resolver();
+    let tools_dir = state.paths.tools_dir();
+    let temp_dir = state.paths.temp_dir().join("tool_dl");
+    // 查版本要起 curl（秒级），放阻塞线程，别占 async worker（A6）
+    tauri::async_runtime::spawn_blocking(move || {
+        let dl = ToolDownloader::new(tools_dir, temp_dir);
+        let name = kind.tool().name().to_string();
+        let resolved = resolver.resolve_with_source(kind.tool()).ok();
+        let (path, source_label, local_version) = match &resolved {
+            Some((p, src)) => (
+                Some(p.to_string_lossy().into_owned()),
+                Some(
+                    match src {
+                        ToolSource::Configured => "设置路径",
+                        ToolSource::Managed => "tools\\",
+                        ToolSource::Path => "系统 PATH",
+                    }
+                    .to_string(),
+                ),
+                ytdlp_core::exec::tool_version_at(kind.tool(), p),
+            ),
+            None => (None, None, None),
+        };
+        let (latest_version, latest_err) = match dl.latest_version_result(kind) {
+            Ok(v) => (Some(v), None),
+            Err(e) => (None, Some(e)),
+        };
+        let has_update = latest_version
+            .as_ref()
+            .map(|remote| match &local_version {
+                Some(l) => !ytdlp_core::exec::versions_equal(l, remote),
+                None => true,
+            });
+        let local_desc = match (&local_version, &source_label) {
+            (Some(v), Some(s)) => format!("当前 {v}（{s}）"),
+            (None, Some(s)) => format!("版本未知（{s}）"),
+            _ => "未找到（设置路径 / tools\\ / 系统 PATH 均未命中）".to_string(),
+        };
+        let mut message = format!("{name}：{local_desc}");
+        match (&latest_version, has_update) {
+            (Some(remote), Some(true)) => {
+                if source_label.as_deref() == Some("系统 PATH") {
+                    message.push_str(&format!(
+                        "；远端最新 {remote}。点「下载」会装一份到 tools\\ 并改用它（不动系统 PATH 里的那份）"
+                    ));
+                } else if path.is_none() {
+                    message.push_str(&format!("；远端最新 {remote}。点「下载」安装到 tools\\"));
+                } else {
+                    message.push_str(&format!("；远端最新 {remote}。点「下载」更新当前这一份"));
+                }
+            }
+            (Some(_), _) => message.push_str("；已是最新"),
+            _ => {
+                if let Some(e) = latest_err {
+                    message.push_str(&format!("；远端版本查询失败：{e}"));
+                }
+            }
+        }
+        Ok(ToolCheckResult {
+            tool,
+            name,
+            path,
+            source: source_label,
+            local_version,
+            latest_version,
+            has_update,
+            message,
+        })
+    })
+    .await
+    .map_err(|e| format!("检查任务异常：{e}"))?
+}
+
+/// 依赖页「下载」：安装到 `tools\`，或就地更新当前生效的那一份
+/// （设置里填的路径 / `tools\` 托管副本；当前用系统 PATH 的则装一份托管副本）。
+/// 下载前先比对版本，已是最新就直接返回，不重复下载。
 #[tauri::command]
 pub async fn download_tool(
     app: AppHandle,
     state: State<'_, AppState>,
     win: tauri::WebviewWindow,
     tool: String,
-    update: bool,
 ) -> CmdResult<ToolInstallResult> {
     ensure_main_window(&win)?;
     let kind = ToolKind::from_config_key(&tool).ok_or_else(|| format!("未知工具键：{tool}"))?;
+    let tools_dir = state.paths.tools_dir();
     // 注册取消标志（前端点"取消"置 true）。同一工具不允许并发下载：
     // 用 try_register_cancel **原子**"判定并占用"——已存在即返回 None，
     // 避免 is_some()+register 之间两次并发调用都拿到同一 flag 各下载一份。
@@ -106,13 +205,7 @@ pub async fn download_tool(
     let flag = state
         .try_register_cancel(&cancel_key)
         .ok_or_else(|| "该工具正在下载中".to_string())?;
-    let tools_dir = state.paths.tools_dir();
-    // 工具维护流量（github.com / gyan.dev）走应用代理：这两个域通常不在用户的
-    // "下载站点分流"白名单里，但被墙时依赖下载/更新必须仍可用。
-    // 代理地址留空则回退默认代理（见 NetworkConfig::effective_proxy）。
-    let proxy = state.config.lock().network.effective_proxy();
-    let dl = ToolDownloader::new(tools_dir.clone(), state.paths.temp_dir().join("tool_dl"))
-        .with_proxy(Some(proxy));
+    let dl = ToolDownloader::new(tools_dir.clone(), state.paths.temp_dir().join("tool_dl"));
     let ctx = ToolInstallCtx {
         app: &app,
         state: state.inner(),
@@ -121,8 +214,8 @@ pub async fn download_tool(
         key: tool.as_str(),
     };
 
-    let outcome = run_tool_install(&ctx, kind, update, &flag).await;
-    // 无论成功/失败/取消（含"未找到""已是最新"这类早退）都清理取消标志，
+    let outcome = run_tool_install(&ctx, kind, &flag).await;
+    // 无论成功/失败/取消（含"已是最新"这类早退）都清理取消标志，
     // 否则注册表条目泄漏，之后每次点按钮都报"该工具正在下载中"
     state.cancels.lock().remove(&cancel_key);
     outcome
@@ -141,7 +234,6 @@ struct ToolInstallCtx<'a> {
 async fn run_tool_install(
     ctx: &ToolInstallCtx<'_>,
     kind: ToolKind,
-    update: bool,
     cancel: &Arc<AtomicBool>,
 ) -> CmdResult<ToolInstallResult> {
     let app = ctx.app.clone();
@@ -149,30 +241,30 @@ async fn run_tool_install(
     let resolver = ctx.state.resolver();
     let tools_dir = ctx.tools_dir.to_path_buf();
     let key = ctx.key.to_string();
-    // 「下载 / 更新」全流程都在阻塞线程里：查最新版本、查远端指纹是 curl 网络往返
+    // 「下载」全流程都在阻塞线程里：查最新版本、查远端指纹是 curl 网络往返
     // （秒级），下载与解压是分钟级 IO。放在 async 执行器上会占住 worker
     // （执行器线程数 ≈ CPU 核数），把其它异步命令一起拖慢。
     tauri::async_runtime::spawn_blocking(move || {
-        install_blocking(&app, &dl, &resolver, kind, update, &tools_dir, &key)
+        install_blocking(&app, &dl, &resolver, kind, &tools_dir, &key)
     })
     .await
     .map_err(|e| format!("下载任务异常：{e}"))?
 }
 
-/// 「下载 / 更新」的阻塞执行体（在阻塞线程里调用）。
+/// 「下载」的阻塞执行体（在阻塞线程里调用）。
 fn install_blocking(
     app: &AppHandle,
     dl: &ToolDownloader,
     resolver: &ToolResolver,
     kind: ToolKind,
-    update: bool,
     tools_dir: &Path,
     key: &str,
 ) -> CmdResult<ToolInstallResult> {
-    let dest = match plan_install(dl, resolver, kind, update, tools_dir, key)? {
+    let dest = match plan_download(dl, resolver, kind, tools_dir, key)? {
         InstallPlan::Done(done) => return Ok(done),
         InstallPlan::Download(dest) => dest,
     };
+    let existed = dest.is_file();
     let tool_key = key.to_string();
     let mut prog = |phase: String, pct: f32| {
         let _ = app.emit(
@@ -183,12 +275,12 @@ fn install_blocking(
     let done = dl.download(kind, &dest, &mut prog)?;
     let version = ytdlp_core::exec::tool_version_at(kind.tool(), &done.path);
 
-    // 记下这次安装的远端产物指纹：下次「更新」靠它判断有没有新版本。
-    // load + record + save 走原子方法：两个工具并发"下载/更新"时，
+    // 记下这次安装的远端产物指纹：下次「下载」靠它判断有没有新版本。
+    // load + record + save 走原子方法：两个工具并发"下载"时，
     // 后写入者不会用陈旧索引把先写入者的指纹抹掉。
     if let Some(sha) = &done.remote_sha256 {
         if let Err(e) = InstalledIndex::record_install(tools_dir, key, &done.path, sha) {
-            log::warn(format!("安装指纹写入失败（只影响下次「更新」的判断）：{e}"));
+            log::warn(format!("安装指纹写入失败（只影响下次「下载」的判断）：{e}"));
         }
     }
 
@@ -197,11 +289,7 @@ fn install_blocking(
         .as_deref()
         .map(|v| format!("（{v}）"))
         .unwrap_or_default();
-    let verb = if update {
-        "已更新到"
-    } else {
-        "已安装到"
-    };
+    let verb = if existed { "已更新到" } else { "已安装到" };
     Ok(ToolInstallResult {
         path: done.path.to_string_lossy().into_owned(),
         version,
@@ -209,65 +297,45 @@ fn install_blocking(
     })
 }
 
-/// 下载 / 更新的前置判断（联网的只有"查版本号"或"查产物指纹"一步）。
-fn plan_install(
+/// 「下载」的前置判断（联网的只有"查版本号"或"查产物指纹"一步）。
+///
+/// 目标选择：设置里填的路径 / `tools\` 托管副本 → 就地更新；
+/// 当前用的是系统 PATH 或根本没找到 → 装到 `tools\`（不越界改系统安装）。
+fn plan_download(
     dl: &ToolDownloader,
     resolver: &ToolResolver,
     kind: ToolKind,
-    update: bool,
     tools_dir: &Path,
     key: &str,
 ) -> CmdResult<InstallPlan> {
     let name = kind.tool().name();
-    if !update {
-        // 下载：固定落 tools\，已有托管副本就不重复下
-        let dest = dl.target_path(kind);
-        if dl.is_installed(kind) {
-            let version = ytdlp_core::exec::tool_version_at(kind.tool(), &dest);
-            let vs = version
+    let managed = dl.target_path(kind);
+    let target = match resolver.resolve_with_source(kind.tool()) {
+        Ok((p, ToolSource::Configured)) | Ok((p, ToolSource::Managed)) => p,
+        _ => managed,
+    };
+    if target.is_file() {
+        let local = ytdlp_core::exec::tool_version_at(kind.tool(), &target);
+        // 有版本号的（yt-dlp / deno）比版本号；没有版本号的（ffmpeg / ffprobe 滚动构建）比产物指纹
+        let unchanged = match (&local, dl.latest_version(kind)) {
+            (Some(l), Some(remote)) => ytdlp_core::exec::versions_equal(l, &remote),
+            _ => {
+                let remote = dl.remote_sha(kind);
+                let index = InstalledIndex::load(tools_dir);
+                installed_matches(index.get(key), &target, remote.as_deref())
+            }
+        };
+        if unchanged {
+            let vs = local
                 .as_deref()
                 .map(|v| format!("（{v}）"))
                 .unwrap_or_default();
             return Ok(InstallPlan::Done(ToolInstallResult {
-                path: dest.to_string_lossy().into_owned(),
-                version,
-                message: format!("{name}{vs}已在 tools\\ 中；如需检查新版本请点\"更新\""),
+                path: target.to_string_lossy().into_owned(),
+                version: local,
+                message: format!("{name}{vs}已是最新，无需下载"),
             }));
         }
-        return Ok(InstallPlan::Download(dest));
-    }
-
-    // 更新：只动"当前生效的那一份"
-    let (target, source) = resolver
-        .resolve_with_source(kind.tool())
-        .map_err(|e| format!("{e}。请先点\"下载\"装一份托管副本，或在设置里填写路径"))?;
-    if source == ToolSource::Path {
-        return Err(format!(
-            "{name} 当前用的是系统 PATH 里的 {}：请在系统里手动更新，或点\"下载\"在本程序 tools\\ 目录装一份托管副本（之后就能在这里更新）",
-            target.display()
-        ));
-    }
-
-    let local = ytdlp_core::exec::tool_version_at(kind.tool(), &target);
-    // 有版本号的（yt-dlp / deno）比版本号；没有版本号的（ffmpeg / ffprobe 滚动构建）比产物指纹
-    let unchanged = match (&local, dl.latest_version(kind)) {
-        (Some(l), Some(remote)) => ytdlp_core::exec::versions_equal(l, &remote),
-        _ => {
-            let remote = dl.remote_sha(kind);
-            let index = InstalledIndex::load(tools_dir);
-            installed_matches(index.get(key), &target, remote.as_deref())
-        }
-    };
-    if unchanged {
-        let vs = local
-            .as_deref()
-            .map(|v| format!("（{v}）"))
-            .unwrap_or_default();
-        return Ok(InstallPlan::Done(ToolInstallResult {
-            path: target.to_string_lossy().into_owned(),
-            version: local,
-            message: format!("{name}{vs}已是最新，无需更新"),
-        }));
     }
     Ok(InstallPlan::Download(target))
 }

@@ -301,22 +301,20 @@ fn log_item(app: &AppHandle, id: &str, line: impl Into<String>) {
 
 /// 用 yt-dlp 拉远程缩略图（解析链路取封面的唯一路径）。
 ///
-/// 不走 curl：curl 不走 Windows 系统代理（WinINET），且 schannel + socks5 兼容性差
-/// （经常 server closed abruptly）；yt-dlp 与主下载共用同一套代理/TLS（openssl），
-/// 行为最一致。`--write-thumbnail --skip-download` 只拉封面不下载视频。
+/// 不走 curl：schannel 与 socks5 兼容性差（经常 server closed abruptly），
+/// yt-dlp 与主下载共用同一套 TLS（openssl）与系统代理，行为最一致。`--write-thumbnail --skip-download` 只拉封面不下载视频。
 ///
 /// **Cookie**：按视频页面 host 从站点 Cookie 库导出到本任务临时目录，随 tmp 清理。
 /// YouTube 对无 Cookie 的缩略图请求会触发 bot 校验（"Sign in to confirm you're
 /// not a bot"），因此缩略图与解析/下载同口径带 Cookie；库文件本身只读，导出文件
 /// 用完即删，不会污染 `config/cookies/`。
-// 参数较多是封面链路的固有形态（路径/代理/Cookie 来源/日志），按项目惯例放行。
+// 参数较多是封面链路的固有形态（路径/Cookie 来源/日志），按项目惯例放行。
 #[allow(clippy::too_many_arguments)]
 fn fetch_thumb_ytdlp(
     resolver: &ToolResolver,
     video_url: &str,
     dest: &Path,
     temp_root: &Path,
-    proxy: Option<&str>,
     cookies_host: Option<&str>,
     cookies_dir: &Path,
     cache_dir: Option<&Path>,
@@ -360,12 +358,6 @@ fn fetch_thumb_ytdlp(
     if let Some(cd) = cache_dir {
         args.push("--cache-dir".into());
         args.push(cd.to_string_lossy().into_owned());
-    }
-    if let Some(p) = proxy {
-        if !p.is_empty() {
-            args.push("--proxy".into());
-            args.push(p.to_string());
-        }
     }
     if let Some(cf) = &cookies_file {
         args.push("--cookies".into());
@@ -795,11 +787,7 @@ fn run_probe(app: AppHandle, id: String, auto_ready: bool) {
     log_item(&app, &id, "开始解析元数据…");
 
     let resolver = state.resolver();
-    // 一次锁内读齐 network + download.playlist，避免多次加锁
-    let (network, playlist_on) = {
-        let cfg = state.config.lock();
-        (cfg.network.clone(), cfg.download.playlist)
-    };
+    let playlist_on = state.config.lock().download.playlist;
     // 任务私有临时目录：cookie 导出落这里，任务结束整体清理
     let task_tmp = state.paths.task_temp_dir(&id);
     let _ = std::fs::create_dir_all(&task_tmp);
@@ -815,7 +803,6 @@ fn run_probe(app: AppHandle, id: String, auto_ready: bool) {
             &resolver,
             item.url.as_deref().unwrap_or_default(),
             netscape.as_deref(),
-            &network,
             Some(&ytdlp_cache),
             playlist_on,
             Some(&cancel),
@@ -870,7 +857,7 @@ fn run_probe(app: AppHandle, id: String, auto_ready: bool) {
             // 会被跟踪/后处理。这里改为失败并提示开启开关。
             let playlist_blocked = url_src && !playlist_on && p.is_playlist;
             if playlist_task {
-                match expand_playlist(&app, &id, p.entries, &cancel) {
+                match expand_playlist(&app, &id, p.entries, &cancel, auto_ready) {
                     Ok(n) => ytdlp_core::log::info(format!("播放列表 {id} 展开为 {n} 集")),
                     Err(f) => handle_probe_failure(&app, &id, &cancel, &f, "播放列表展开失败"),
                 }
@@ -935,10 +922,6 @@ fn run_probe(app: AppHandle, id: String, auto_ready: bool) {
                     let video_url = item.url.clone();
                     // 本地文件优先取内嵌封面（元数据），与桌面缩略图同源
                     let resolver2 = resolver.clone();
-                    // 缩略图代理按视频页面 URL 解析（而非缩略图 URL i.ytimg.com）——
-                    // 用户勾的是 youtube.com，i.ytimg.com 不匹配；缩略图属于该视频，
-                    // 应跟视频走同一代理。
-                    let thumb_proxy = video_url.as_deref().and_then(|u| network.resolve_proxy(u));
                     // 缩略图与解析/下载同口径带站点 Cookie：YouTube 对无 Cookie 的
                     // 缩略图请求会触发 bot 校验。Cookie 由 fetch_thumb_ytdlp 导出到
                     // 任务临时目录，随 tmp 清理，不污染站点库。
@@ -948,8 +931,8 @@ fn run_probe(app: AppHandle, id: String, auto_ready: bool) {
                     tauri::async_runtime::spawn_blocking(move || {
                         let dest = ytdlp_core::thumbs::thumb_path(&cache_dir, &id2);
                         // URL 视频：直接用 yt-dlp --write-thumbnail --skip-download 下载缩略图。
-                        // 与下载视频走同一套代理/cookies/TLS(openssl)，不走 curl（schannel
-                        // + socks5 兼容性差，经常 server closed abruptly）。
+                        // 与下载视频同一套 cookies/TLS(openssl) 与系统代理，不走 curl
+                        // （schannel + socks5 兼容性差，经常 server closed abruptly）。
                         // 本地文件：优先取内嵌封面（ffmpeg），无封面流才抽帧。
                         let r = if video_url.is_some() {
                             if let Some(vurl) = &video_url {
@@ -958,7 +941,6 @@ fn run_probe(app: AppHandle, id: String, auto_ready: bool) {
                                     vurl,
                                     &dest,
                                     &thumb_tmp_root,
-                                    thumb_proxy.as_deref(),
                                     thumb_host.as_deref(),
                                     &cookies_dir,
                                     Some(&ytdlp_cache),
@@ -1127,19 +1109,74 @@ pub fn list_items_lite(
 /// 取某条目的下载格式列表（格式选择弹窗打开时按需拉取）。
 ///
 /// `list_items_lite` 已清空 `download_formats` 以压缩轮询体积，弹窗打开时
-/// 调此命令取回完整格式列表。
+/// 调此命令取回完整格式列表。播放列表展开出的条目没有格式表（flat 模式不提供），
+/// 这里按需补一次 `-J`：只回填 `meta.download_formats`（顺带补时长/标题），
+/// 不改状态、不生成封面。下载本身用默认格式即可，格式表只服务"手动挑清晰度"。
 #[tauri::command(async)]
-pub fn get_item_formats(
+pub async fn get_item_formats(
+    app: AppHandle,
     win: tauri::WebviewWindow,
     state: State<'_, AppState>,
     id: String,
 ) -> CmdResult<Vec<ytdlp_core::model::DownloadFormat>> {
     ensure_main_window(&win)?;
-    let hist = state.history.lock();
-    Ok(hist
-        .get(&id)
-        .map(|i| i.meta.download_formats.clone())
-        .unwrap_or_default())
+    let (cached, item) = {
+        let hist = state.history.lock();
+        match hist.get(&id) {
+            Some(i) => (i.meta.download_formats.clone(), i.clone()),
+            None => return Ok(Vec::new()),
+        }
+    };
+    // 已有格式表 → 直接回
+    if !cached.is_empty() {
+        return Ok(cached);
+    }
+    // 非 URL 条目（本地文件）没有懒解析通道，原样返回（通常为空）
+    let Some(url) = item.url.clone() else {
+        return Ok(Vec::new());
+    };
+    let resolver = state.resolver();
+    let cache = state.paths.yt_dlp_cache_dir();
+    let task_tmp = state.paths.task_temp_dir(&id);
+    let _ = std::fs::create_dir_all(&task_tmp);
+    // Cookie 导出落任务临时目录，解析完即整体清掉（与 run_probe 同口径）
+    let (netscape, cookie_warn) = resolve_cookies(state.inner(), &item, &task_tmp);
+    if let Some(w) = cookie_warn {
+        log_item(&app, &id, w);
+    }
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        probe::probe_url(
+            &resolver,
+            &url,
+            netscape.as_deref(),
+            Some(&cache),
+            false,
+            None,
+            |_| {},
+        )
+    })
+    .await;
+    // 先清任务临时目录再判 join 结果：解析线程异常也留不下 cookie 副本
+    let _ = std::fs::remove_dir_all(&task_tmp);
+    let res = joined.map_err(|e| format!("解析任务异常：{e}"))?;
+    match res {
+        Ok(p) => {
+            let formats = p.meta.download_formats.clone();
+            update_item(&app, &id, |it| {
+                it.meta.download_formats = formats.clone();
+                if it.meta.duration_secs.is_none() {
+                    it.meta.duration_secs = p.meta.duration_secs;
+                }
+                if it.title.trim().is_empty() {
+                    if let Some(t) = p.meta.title.clone() {
+                        it.title = t;
+                    }
+                }
+            });
+            Ok(formats)
+        }
+        Err(f) => Err(f.message),
+    }
 }
 
 /// 取某条目的完整日志（打开日志弹窗时按需拉取的权威副本）。
@@ -1341,17 +1378,19 @@ pub fn set_sections(
     Ok(())
 }
 
-/// 播放列表展开（DL-09）：使用解析阶段已拿到的 flat-playlist 条目，
-/// 逐条作为独立条目解析平铺（不再二次请求 yt-dlp）。
+/// 播放列表展开（DL-09）：把 flat-playlist 条目直接平铺为可下载条目。
 ///
-/// 逐集在单个后台线程里**顺序**解析：大合集（数百集）若每集各开线程，
-/// 会瞬间并发起等量 yt-dlp 子进程，打满系统资源并容易触发站点风控；
-/// 顺序解析每集就绪即回显（item:update），体验可接受。
+/// flat 结果已带 title / duration / url，足够入列与直接下载（默认格式无需格式表）。
+/// 早先这里为每一集再跑一次 `yt-dlp -J`，几百集的合集就是几百次串行解析
+///（每集数秒，合计几十分钟），而换来的只是格式下拉与封面。现在改为懒解析：
+/// 条目先以"已就绪"入列，用户点「格式选择」时再单独解析那一集（见
+/// `get_item_formats`）；封面暂不补，列表显示占位图。展开本身是纯内存操作，秒级完成。
 fn expand_playlist(
     app: &AppHandle,
     id: &str,
     entries: Vec<probe::PlaylistEntry>,
     cancel: &Arc<AtomicBool>,
+    auto_ready: bool,
 ) -> Result<usize, probe::ProbeFailure> {
     if entries.is_empty() {
         return Err(probe::ProbeFailure {
@@ -1374,7 +1413,21 @@ fn expand_playlist(
         }
         for e in entries {
             let mut entry = MediaItem::from_url(e.url);
+            // 站点/域名不解析也能从 URL 得到：Cookie 选择与缩略图都按它走，
+            // 少了它，展开出的条目在下载时会被当成"无站点"处理。
+            entry.host = entry
+                .url
+                .as_deref()
+                .and_then(ytdlp_core::cookies::host_from_url);
+            if let Some(t) = e.title {
+                entry.meta.title = Some(t.clone());
+                entry.title = t;
+            }
+            entry.meta.duration_secs = e.duration;
             entry.audio_only = default_audio_only;
+            // flat 信息不足以填格式表，但足以下载；直接置"已就绪"，不再逐集解析
+            entry.status = Status::Ready;
+            entry.push_log("由播放列表展开（未解析格式，点「格式选择」时再解析）".to_string());
             ids.push(entry.id.clone());
             hist.upsert(entry);
         }
@@ -1387,15 +1440,24 @@ fn expand_playlist(
     // 先移除父条目再发 list:changed：否则前端可能在刷新时把父条目又画回来
     let _ = app.emit("item:removed", serde_json::json!({ "id": id }));
     let _ = app.emit("list:changed", ());
-    let app2 = app.clone();
-    std::thread::spawn(move || {
-        for eid in ids {
-            // 逐集顺序解析（每个解析都受全局解析闸门约束，不会因合集过大
-            // 而瞬间起等量子进程）
-            let _slot = ProbeSlot::acquire();
-            run_probe(app2.clone(), eid, true);
-        }
-    });
+    // 与逐集解析时代一致：自动下载开着就发可下载信号。两点讲究：
+    // 1) 先等一拍再发——此刻前端刚收到 list:changed、正在拉列表，
+    //    发早了它在本地还找不到这些 id，倒计时会白丢；
+    // 2) 逐条错开（350ms）——几百集同时倒计时会同时起几百个定时器、
+    //    每秒几百次重绘，界面直接卡住；错开后同时在跑的倒计时只有十来个，
+    //    真正的并发仍由后端的下载队列闸门控制。
+    if auto_ready {
+        let app2 = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            for eid in ids {
+                let _ = app2.emit("item:ready", serde_json::json!({ "id": eid }));
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
+        });
+    }
+    // 展开是一次性写入 N 条，必须落盘（此前靠逐集解析的 update_item 顺带持久化）
+    persist(app);
     Ok(n)
 }
 
@@ -1616,7 +1678,7 @@ pub fn retry_item(app: AppHandle, win: tauri::WebviewWindow, id: String) -> CmdR
     }
     let app2 = app.clone();
     std::thread::spawn(move || {
-        // 与 add_url/add_local/expand_playlist 同口径：解析线程也受 ProbeSlot 闸门约束，
+        // 与 add_url/add_local 同口径：解析线程也受 ProbeSlot 闸门约束，
         // 否则批量"重试失败条目"会瞬间起等量 yt-dlp，突破 PROBE_CONCURRENCY。
         let _slot = ProbeSlot::acquire();
         run_probe(app2, id, true);

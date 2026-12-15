@@ -13,9 +13,9 @@
         "create": false,
         "title": "影栈（ytdlp-FFmpeg-GUI）",
         "width": 1280,
-        "height": 800,
+        "height": 640,
         "minWidth": 1024,
-        "minHeight": 640,
+        "minHeight": 600,
         "center": true
       }
     ],

@@ -113,7 +113,6 @@ pub(super) fn run_download_task(
         resolver,
         out_dir,
         template,
-        proxy,
         netscape,
         sections,
         selected_has_audio,
@@ -133,14 +132,10 @@ pub(super) fn run_download_task(
         };
         let url = item.url.clone().unwrap_or_default();
         let previous_path = item.path.clone().map(std::path::PathBuf::from);
-        // 一次锁内读齐 download + general + network
-        let (cfg, general, proxy) = {
+        // 一次锁内读齐 download + general
+        let (cfg, general) = {
             let c = state.config.lock();
-            (
-                c.download.clone(),
-                c.general.clone(),
-                c.network.resolve_proxy(&url),
-            )
+            (c.download.clone(), c.general.clone())
         };
         let resolver = state.resolver();
         let out_dir = default_output_dir(&state);
@@ -176,7 +171,6 @@ pub(super) fn run_download_task(
             resolver,
             out_dir,
             template,
-            proxy,
             netscape,
             sections,
             selected_has_audio,
@@ -195,7 +189,6 @@ pub(super) fn run_download_task(
         out_dir: out_dir.clone(),
         filename_template: template,
         embed_cover: cfg.embed_cover,
-        proxy,
         cookies_file: netscape,
         sections,
         js_runtime,
@@ -257,21 +250,7 @@ pub(super) fn run_download_task(
 
     // 后处理（DL-04）
     let first = outcome.output_paths.first().cloned();
-    if outcome.matched_by_scan {
-        // 产物是"目录里新出现的最新媒体文件"（弱证据）：并发下载写同一个输出目录
-        // 时可能是别人的产物，因此只提示、不后处理、不写入条目 path
-        log_item(
-            &app,
-            &id,
-            format!(
-                "疑似产物（按目录新增文件推断，未做后处理）：{}",
-                first
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default()
-            ),
-        );
-    } else if outcome.preexisting {
+    if outcome.preexisting {
         let same_item_file = first
             .as_ref()
             .zip(previous_path.as_ref())
@@ -353,15 +332,11 @@ fn finish_download(
     result: Result<download::DownloadOutcome, CoreError>,
 ) {
     let state = app.state::<AppState>();
-    // 本次任务的最终产物（回填 path + 抽帧封面共用）。
-    // 目录扫描来的"弱证据"产物不写进条目：它可能根本不是本次任务的产物。
-    let final_path = result.as_ref().ok().and_then(|o| {
-        if o.matched_by_scan {
-            None
-        } else {
-            o.output_paths.first().cloned()
-        }
-    });
+    // 本次任务的最终产物（回填 path + 抽帧封面共用）
+    let final_path = result
+        .as_ref()
+        .ok()
+        .and_then(|o| o.output_paths.first().cloned());
     let final_path_str = final_path
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());

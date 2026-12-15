@@ -316,13 +316,6 @@ pub struct ToolDownloader {
     pub temp_dir: PathBuf,
     /// 取消标志（下载中点"取消"置 true → kill curl）
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// 应用代理地址（设置-网络）。工具维护流量（github.com / gyan.dev）统一走它：
-    /// 这两个域通常不在用户的"下载站点分流"白名单里，而被墙时依赖下载/更新必须仍
-    /// 可用。由调用方（commands/tools.rs）传入 `NetworkConfig::effective_proxy()`，
-    /// 即**代理地址留空时回退默认本地代理**（`socks5://127.0.0.1:10808`，见
-    /// [`crate::config::NetworkConfig::effective_proxy`]）；本类型不做任何回退，
-    /// 拿到 None/空值就不加 `--proxy`（curl 仍会自行读取 HTTP(S)_PROXY 环境变量）。
-    pub proxy: Option<String>,
 }
 
 impl ToolDownloader {
@@ -332,24 +325,13 @@ impl ToolDownloader {
             tools_dir: tools_dir.into(),
             temp_dir: temp_dir.into(),
             cancel: None,
-            proxy: None,
         }
     }
 
-    /// 设置应用代理（空串视为未设置）。
-    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
-        self.proxy = proxy.filter(|p| !p.trim().is_empty());
-        self
-    }
-
-    /// 构造 curl 命令：统一附加代理，并**如实记录**完整命令行（含代理地址）。
-    /// 工具维护无条目日志上下文，写入进程日志 `logs/app-*.log`。
+    /// 构造 curl 命令：如实记录完整命令行（写进程日志 `logs/app-*.log`）。
+    /// 不加 `--proxy`：curl 自行读取 `http(s)_proxy` 环境变量，系统代理由网络层处理。
     fn curl(&self, args: &[&str]) -> std::process::Command {
-        let mut v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        if let Some(p) = &self.proxy {
-            v.push("--proxy".into());
-            v.push(p.clone());
-        }
+        let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         crate::log::info(format!(
             "[命令] {}",
             crate::exec::display_command("curl", &v)
@@ -381,24 +363,35 @@ impl ToolDownloader {
     /// 远端最新版本号（按工具的版本 feed 查询）。
     /// feed 取不到 / 网络失败返回 None（调用方回退指纹或按"需要更新"处理）。
     pub fn latest_version(&self, kind: ToolKind) -> Option<String> {
-        match kind.version_feed()? {
+        self.latest_version_result(kind).ok()
+    }
+
+    /// 同 [`Self::latest_version`]，但把失败原因带出来（依赖页「检查」要显示给用户）。
+    pub fn latest_version_result(&self, kind: ToolKind) -> Result<String, String> {
+        let feed = kind
+            .version_feed()
+            .ok_or_else(|| "该工具没有版本查询地址".to_string())?;
+        match feed {
             VersionFeed::Text(url) => {
                 let mut cmd = self.curl(&["-sS", "--fail", "--max-time", "20", url]);
                 crate::exec::hide_console(&mut cmd);
-                let out = cmd.output().ok()?;
+                let out = cmd
+                    .output()
+                    .map_err(|e| format!("无法调用 curl：{e}"))?;
                 if !out.status.success() {
-                    return None;
+                    return Err(curl_failure_reason(&out));
                 }
                 let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if v.is_empty() {
-                    None
+                    Err("版本 feed 返回空内容".into())
                 } else {
-                    Some(v)
+                    Ok(v)
                 }
             }
             VersionFeed::GithubLatest(url) => {
-                std::fs::create_dir_all(&self.temp_dir).ok()?;
-                // 文件名带工具名：同时点两个工具的"更新"时互不覆盖（进程 id 是同一个）
+                std::fs::create_dir_all(&self.temp_dir)
+                    .map_err(|e| format!("创建临时目录失败：{e}"))?;
+                // 文件名带工具名：同时点两个工具的"检查/下载"时互不覆盖（进程 id 是同一个）
                 let head = self.temp_dir.join(format!(
                     "head-{}-{}.txt",
                     kind.exe_name(),
@@ -406,7 +399,7 @@ impl ToolDownloader {
                 ));
                 let head_str = head.to_string_lossy().into_owned();
                 let mut cmd = self.curl(&[
-                    "-sIL",
+                    "-sSIL",
                     "--fail",
                     "--max-time",
                     "20",
@@ -417,13 +410,14 @@ impl ToolDownloader {
                     url,
                 ]);
                 crate::exec::hide_console(&mut cmd);
-                let out = cmd.output().ok();
+                let out = cmd.output();
                 let _ = std::fs::remove_file(&head);
-                let out = out?;
+                let out = out.map_err(|e| format!("无法调用 curl：{e}"))?;
                 if !out.status.success() {
-                    return None;
+                    return Err(curl_failure_reason(&out));
                 }
                 parse_release_tag(&String::from_utf8_lossy(&out.stdout))
+                    .ok_or_else(|| "无法从 release 重定向里解析版本号".to_string())
             }
         }
     }
@@ -600,7 +594,7 @@ impl ToolDownloader {
             return Err(if err.is_empty() {
                 format!("下载失败 {url}")
             } else {
-                format!("下载失败 {url}: {err}")
+                format!("下载失败 {url}: {}", friendly_curl_error(&err))
             });
         }
         let done = std::fs::metadata(&raw).map(|m| m.len()).unwrap_or(0);
@@ -624,7 +618,7 @@ impl ToolDownloader {
     /// 查询远端文件总大小（HEAD 跟随重定向）。
     /// 取不到（CDN 不给 content-length / 网络异常）返回 None，调用方退化为阶段提示。
     fn remote_size(&self, url: &str) -> Option<u64> {
-        let mut cmd = self.curl(&["-sIL", "--fail", "--max-time", "20", url]);
+        let mut cmd = self.curl(&["-sSIL", "--fail", "--max-time", "20", url]);
         crate::exec::hide_console(&mut cmd);
         let out = cmd.output().ok()?;
         if !out.status.success() {
@@ -794,6 +788,55 @@ fn sha256_hex(path: &Path) -> Result<String, std::io::Error> {
         hasher.update(&buf[..n]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// 把 curl 原始报错补一句"该往哪儿查"，原文照留便于排查。
+pub fn friendly_curl_error(err: &str) -> String {
+    let mut s = err.trim().to_string();
+    let low = s.to_ascii_lowercase();
+    if low.contains("could not connect")
+        || low.contains("failed to connect")
+        || low.contains("connection refused")
+    {
+        s.push_str("（网络不可达：请检查网络连接，或确认代理软件已开启\"系统代理\"）");
+    } else if low.contains("timed out") || low.contains("timeout") {
+        s.push_str("（连接超时：请检查网络或代理节点）");
+    } else if low.contains("certificate") || low.contains("ssl") {
+        s.push_str("（TLS/证书错误：请检查系统时间，或代理是否劫持了 HTTPS）");
+    } else if low.contains("404") || low.contains("not found") {
+        s.push_str("（远端地址不存在：可能发布改名，请点「链接」查看下载页）");
+    }
+    s
+}
+
+/// 从 curl 的失败输出里拼出可读原因。
+///
+/// `-sS` 只保证"有 stderr"，但部分分支（`-sIL` 取头）出错时 stderr 仍可能为空，
+/// 只剩退出码——直接抛 `curl 退出码 Some(7)` 等于没说，故按退出码补一条人话。
+fn curl_failure_reason(out: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let code = out.status.code();
+    let mut s = if err.is_empty() {
+        match code {
+            Some(7) => "连接失败（curl 7：连不上目标主机或代理）".to_string(),
+            Some(6) => "域名解析失败（curl 6：DNS 查不到主机）".to_string(),
+            Some(28) => "连接超时（curl 28）".to_string(),
+            Some(35) | Some(60) => "TLS/证书校验失败（curl 35/60）".to_string(),
+            Some(22) => "远端返回错误状态码（curl 22，如 404）".to_string(),
+            Some(c) => format!("curl 退出码 {c}"),
+            None => "curl 被异常终止（无退出码）".to_string(),
+        }
+    } else {
+        friendly_curl_error(&err)
+    };
+    let connect_like = code == Some(7)
+        || s.contains("Could not connect")
+        || s.contains("Failed to connect")
+        || s.contains("网络不可达");
+    if connect_like {
+        s.push_str("（本次由 curl 直连，未带 --proxy）");
+    }
+    s
 }
 
 #[cfg(test)]

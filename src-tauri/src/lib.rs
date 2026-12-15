@@ -144,6 +144,7 @@ pub fn run() {
             commands::cookies::list_cookies,
             commands::cookies::delete_cookie,
             commands::tools::probe_dependencies,
+            commands::tools::check_tool,
             commands::tools::download_tool,
             commands::tools::cancel_tool_download,
             commands::tools::tool_urls,

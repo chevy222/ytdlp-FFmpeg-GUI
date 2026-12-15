@@ -71,11 +71,6 @@
   .roticon{width:30px;height:30px;border:none;background:var(--parchment);border-radius:var(--r-sm);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;color:var(--ink-2);padding:0;transition:background .15s}
   .roticon:hover{background:#ebebef}
   .roticon svg{display:block}
-  /* 常用代理端口快捷标签 */
-  .proto-tags{display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap;flex-basis:100%}
-  .proto-tags .proto-hint{font-size:12px;color:var(--ink-48)}
-  .proto-tag{border:1px solid var(--line);background:var(--pearl);border-radius:999px;padding:4px 12px;font-size:12px;font-family:inherit;color:var(--ink-2);cursor:pointer;transition:background .15s,border-color .15s,color .15s}
-  .proto-tag:hover{background:var(--pri-tint);border-color:var(--pri);color:var(--pri)}
   /* ===== 列表（白卡 + hairline 行分界）===== */
   .table-wrap{flex:1;overflow:auto;min-height:0;padding:0 24px 20px}
   .table-wrap.has-list{background:var(--canvas);border:1px solid var(--line);border-radius:var(--r-lg);margin:12px 24px 16px;padding:0}
@@ -333,7 +328,6 @@
     <div class="bd">
       <div class="nav" id="setNav">
         <button data-page="deps" class="on">依赖</button>
-        <button data-page="network">网络</button>
         <button data-page="cookie">Cookie</button>
         <button data-page="download">下载</button>
         <button data-page="transcode">转码</button>

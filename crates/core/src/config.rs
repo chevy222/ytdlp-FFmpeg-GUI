@@ -5,7 +5,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::cookies::host_from_url;
 use crate::paths::{atomic_write_json, corrupt_backup_path};
 use crate::{CoreError, Result};
 
@@ -131,69 +130,6 @@ pub struct DependenciesConfig {
     pub deno_path: Option<String>,
 }
 
-/// 网络段（§3.6 网络分组：代理地址 + 站点分流）。
-///
-/// `proxy_url` 默认为空字符串（derive Default），但 [`Self::effective_proxy`]
-/// 在空值时回退到 [`DEFAULT_PROXY`]。这样设计是为了：用户清空代理地址=用默认本地代理，
-/// 而不是直连（国内用户配了代理软件但忘了填地址时仍然能用）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct NetworkConfig {
-    pub proxy_url: String,
-    /// 站点分流：站点 -> 是否走代理（其余直连）
-    pub site_proxy: std::collections::HashMap<String, bool>,
-}
-
-/// 未填写代理地址时使用的默认代理（本地常见 SOCKS5 端口）。
-///
-/// 语义：勾了"走代理"就必须有代理可用，否则等于白勾；留空时回退到本默认值。
-/// deno（PO Token 生成）等子进程不走 Windows 系统代理/TUN，也依赖这里给出显式地址。
-pub const DEFAULT_PROXY: &str = "socks5://127.0.0.1:10808";
-
-impl NetworkConfig {
-    /// 站点分流解析：返回该 URL 应使用的代理地址。
-    /// 白名单规则：仅分流中勾选（=走代理）的站点使用代理，其余一律直连。
-    /// **代理地址留空时回退 [`DEFAULT_PROXY`]**（见 [`Self::effective_proxy`]）。
-    /// 多条站点规则命中同一 host 时取**最长标签**（最具体优先），避免 HashMap
-    /// 随机迭代导致同 URL 结果不定。
-    pub fn resolve_proxy(&self, url: &str) -> Option<String> {
-        let host = host_from_url(url)?;
-        // 短链接域名映射到主站：youtu.be → youtube.com（用户只需给主站勾代理，
-        // 短链接自动继承主站的代理设置）。
-        let canonical = match host.as_str() {
-            "youtu.be" => "youtube.com".to_string(),
-            _ => host.clone(),
-        };
-        let best = self
-            .site_proxy
-            .iter()
-            .filter(|(site, _)| site_matches(site, &host) || site_matches(site, &canonical))
-            .max_by_key(|(site, _)| site.trim().trim_start_matches('.').len());
-        match best {
-            Some((_, true)) => Some(self.effective_proxy()),
-            _ => None,
-        }
-    }
-
-    /// 生效的代理地址：`proxy_url` 留空（或纯空白）时回退 [`DEFAULT_PROXY`]。
-    pub fn effective_proxy(&self) -> String {
-        if self.proxy_url.trim().is_empty() {
-            DEFAULT_PROXY.to_string()
-        } else {
-            self.proxy_url.clone()
-        }
-    }
-}
-
-/// 站点匹配：精确相等或子域后缀（bilibili.com 命中 www.bilibili.com）。
-fn site_matches(site: &str, host: &str) -> bool {
-    let site = site.trim().trim_start_matches('.').to_lowercase();
-    if site.is_empty() {
-        return false;
-    }
-    host == site || host.ends_with(&format!(".{site}"))
-}
-
 /// 根配置（§7.2）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -202,7 +138,6 @@ pub struct AppConfig {
     pub transcode: TranscodeConfig,
     pub general: GeneralConfig,
     pub dependencies: DependenciesConfig,
-    pub network: NetworkConfig,
 }
 
 impl AppConfig {
@@ -329,7 +264,6 @@ mod tests {
         assert!(c.general.check_update);
         assert_eq!(c.general.history_limit, 100);
         assert!(c.dependencies.yt_dlp_path.is_none());
-        assert_eq!(c.network.proxy_url, "");
     }
 
     #[test]
@@ -351,118 +285,9 @@ mod tests {
         let p = root.path().join("config.json");
         let mut c = AppConfig::default();
         c.general.concurrency = 5;
-        c.network.site_proxy.insert("youtube.com".into(), true);
         c.save(&p).unwrap();
         let back = AppConfig::load(&p).unwrap();
         assert_eq!(back.general.concurrency, 5);
-        assert_eq!(back.network.site_proxy.get("youtube.com"), Some(&true));
-    }
-
-    #[test]
-    fn resolve_proxy_whitelist_only() {
-        // 未配置任何分流站点：即使代理地址非空也一律直连
-        let n = NetworkConfig {
-            proxy_url: "socks5://127.0.0.1:10808".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            n.resolve_proxy("https://www.bilibili.com/video/BV1xx"),
-            None
-        );
-        assert_eq!(n.resolve_proxy("https://www.youtube.com/watch?v=abc"), None);
-        // 未配置任何分流站点：即使代理地址为空也不会有代理（没有站点勾选"走代理"）
-        assert_eq!(
-            NetworkConfig::default().resolve_proxy("https://www.bilibili.com/video/BV1xx"),
-            None
-        );
-    }
-
-    #[test]
-    fn resolve_proxy_falls_back_to_default_when_url_empty() {
-        // 勾了"走代理"但代理地址留空 → 回退默认代理（否则勾了等于白勾）
-        let mut n = NetworkConfig::default();
-        n.site_proxy.insert("youtube.com".into(), true);
-        assert_eq!(n.proxy_url, "");
-        assert_eq!(n.effective_proxy(), DEFAULT_PROXY);
-        assert_eq!(
-            n.resolve_proxy("https://www.youtube.com/watch?v=abc"),
-            Some(DEFAULT_PROXY.to_string())
-        );
-        // 纯空白也视作未填
-        n.proxy_url = "   ".into();
-        assert_eq!(
-            n.resolve_proxy("https://www.youtube.com/watch?v=abc"),
-            Some(DEFAULT_PROXY.to_string())
-        );
-        // 显式填写优先于默认值
-        n.proxy_url = "http://127.0.0.1:7890".into();
-        assert_eq!(
-            n.resolve_proxy("https://www.youtube.com/watch?v=abc"),
-            Some("http://127.0.0.1:7890".to_string())
-        );
-        // 未勾选"走代理"的站点仍直连（即便代理地址为空）
-        assert_eq!(n.resolve_proxy("https://vimeo.com/1"), None);
-    }
-
-    #[test]
-    fn resolve_proxy_site_split() {
-        let mut n = NetworkConfig {
-            proxy_url: "socks5://127.0.0.1:10808".into(),
-            ..Default::default()
-        };
-        n.site_proxy.insert("bilibili.com".into(), false); // 勾选=走代理，此处为直连
-        assert_eq!(
-            n.resolve_proxy("https://www.bilibili.com/video/BV1xx"),
-            None
-        );
-        n.site_proxy.insert("youtube.com".into(), true);
-        assert_eq!(
-            n.resolve_proxy("https://www.youtube.com/watch?v=abc"),
-            Some("socks5://127.0.0.1:10808".to_string())
-        );
-        assert_eq!(n.resolve_proxy("https://vimeo.com/1"), None); // 未配置站点一律直连
-        assert_eq!(n.resolve_proxy("https://api.bilibili.com/x"), None); // 子域命中 false
-    }
-
-    #[test]
-    fn resolve_proxy_short_link_maps_to_main_site() {
-        // youtu.be 短链接自动继承 youtube.com 的代理设置，用户无需单独勾选
-        let mut n = NetworkConfig {
-            proxy_url: "socks5://127.0.0.1:10808".into(),
-            ..Default::default()
-        };
-        n.site_proxy.insert("youtube.com".into(), true);
-        assert_eq!(
-            n.resolve_proxy("https://youtu.be/abc123"),
-            Some("socks5://127.0.0.1:10808".to_string()),
-            "youtu.be 应映射到 youtube.com 走代理"
-        );
-        // youtube.com 设为直连时，youtu.be 也应直连
-        n.site_proxy.insert("youtube.com".into(), false);
-        assert_eq!(
-            n.resolve_proxy("https://youtu.be/abc123"),
-            None,
-            "youtube.com 直连时 youtu.be 也应直连"
-        );
-    }
-
-    #[test]
-    fn resolve_proxy_overlapping_rules_most_specific_wins() {
-        // 重叠规则：bilibili.com=false 与 www.bilibili.com=true 同时存在时，
-        // 结果必须是确定的（最具体=最长标签优先），不随 HashMap 迭代序漂移
-        let mut n = NetworkConfig {
-            proxy_url: "socks5://127.0.0.1:10808".into(),
-            ..Default::default()
-        };
-        n.site_proxy.insert("bilibili.com".into(), false);
-        n.site_proxy.insert("www.bilibili.com".into(), true);
-        for _ in 0..20 {
-            assert_eq!(
-                n.resolve_proxy("https://www.bilibili.com/video/BV1xx"),
-                Some("socks5://127.0.0.1:10808".to_string())
-            );
-            assert_eq!(n.resolve_proxy("https://api.bilibili.com/x"), None);
-        }
     }
 
     #[test]
@@ -589,4 +414,5 @@ mod tests {
         assert!(c.download.embed_cover);
         assert_eq!(c.transcode.max_w, 1920);
     }
+
 }

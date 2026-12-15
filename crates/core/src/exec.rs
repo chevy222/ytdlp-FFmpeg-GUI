@@ -694,53 +694,54 @@ pub fn browser_headers() -> Vec<String> {
     ]
 }
 
+/// yt-dlp 公共参数：下载与 `-J` 解析共用一份。
+///
+/// 六段曾各抄一遍（`download::build_args` 与 `probe::ytdlp_args`），
+/// 加参数时漏改一处就会出现"解析能过、下载不带"的诡异差异。收在这里，
+/// 两条链路只负责各自独有的部分（格式、输出、进度 vs `-J`、`--flat-playlist`）。
+///
+/// - `--ignore-config`：屏蔽用户/便携 config，避免它改写 -o 等关键项；
+/// - `--cache-dir`：提取器缓存收口到 exe 同级（便携模式，不落系统缓存）；
+/// - `--js-runtimes`：YouTube 组件必需；托管/配置的 deno 必须显式传入；
+/// - `--cookies`：空值不传（该站点没有 Cookie 就不必带空文件）。
+///
+/// 代理不在此处：yt-dlp 默认跟随系统代理（Windows 读 WinINET 设置），
+/// 不再由程序另设 `--proxy`。
+pub fn ytdlp_common_args(
+    cache_dir: Option<&Path>,
+    js_runtime: Option<&str>,
+    cookies_file: Option<&Path>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["--ignore-config".into()];
+    if let Some(cd) = cache_dir {
+        args.push("--cache-dir".into());
+        args.push(cd.to_string_lossy().into_owned());
+    }
+    if let Some(rt) = js_runtime.filter(|s| !s.is_empty()) {
+        args.push("--js-runtimes".into());
+        args.push(rt.to_string());
+    }
+    if let Some(cf) = cookies_file {
+        args.push("--cookies".into());
+        args.push(cf.to_string_lossy().into_owned());
+    }
+    args.extend(browser_headers());
+    args
+}
+
 /// 把程序名与参数拼成一条可读的单行命令（**近似回显**，用于日志阅读——
 /// 引号转义不严格等同 cmd/PowerShell 语义，请勿据此当作可直接粘贴的命令）。
-///
-/// **凭据脱敏**：`--proxy`/`--proxy=...` 的值中 `scheme://user:pass@host` 的
-/// userinfo 会被替换为 `***`（[`redact_proxy_userinfo`]），避免代理账号口令随
-/// 条目日志写入 `config/history.json`；其余参数如实回显（日志与真实执行一致）。
 pub fn display_command(program: &str, args: &[String]) -> String {
     let mut s = program.to_string();
-    // `--proxy <值>` 是分离写法：下一个参数才是需要脱敏的值
-    let mut expect_proxy_value = false;
     for a in args {
-        let shown: String = if expect_proxy_value {
-            expect_proxy_value = false;
-            redact_proxy_userinfo(a)
-        } else if a == "--proxy" {
-            expect_proxy_value = true;
-            a.clone()
-        } else if let Some(v) = a.strip_prefix("--proxy=") {
-            format!("--proxy={}", redact_proxy_userinfo(v))
-        } else {
-            a.clone()
-        };
-        if shown.is_empty() || shown.chars().any(|c| c.is_whitespace() || c == '"') {
-            s.push_str(&format!(" \"{}\"", shown.replace('"', "\\\"")));
+        if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c == '"') {
+            s.push_str(&format!(" \"{}\"", a.replace('"', "\\\"")));
         } else {
             s.push(' ');
-            s.push_str(&shown);
+            s.push_str(a);
         }
     }
     s
-}
-
-/// 遮蔽 URL 中的 userinfo（`user:pass@host` → `***@host`），用于日志脱敏。
-///
-/// 同时兼容有 scheme（`socks5://user:pass@host:port`）与无 scheme
-/// （`user:pass@host`）两种代理写法；只处理 host 段里的 `@`，path 中的 `@` 不动。
-fn redact_proxy_userinfo(v: &str) -> String {
-    let (prefix, rest) = match v.find("://") {
-        Some(i) => (&v[..i + 3], &v[i + 3..]),
-        None => ("", v),
-    };
-    let host_part = rest.split('/').next().unwrap_or(rest);
-    if let Some(at) = host_part.find('@') {
-        format!("{prefix}***{}", &rest[at..])
-    } else {
-        v.to_string()
-    }
 }
 
 /// Windows 下隐藏子进程控制台窗口（CREATE_NO_WINDOW），避免 GUI 程序
@@ -984,29 +985,6 @@ mod tests {
             parse_version_line(Tool::Ffmpeg, "ffmpeg version"),
             "ffmpeg version"
         );
-    }
-
-    #[test]
-    fn display_command_redacts_proxy_credentials() {
-        // 分离写法：--proxy 的值 userinfo 被遮蔽
-        let a = vec![
-            "--proxy".to_string(),
-            "socks5://user:pass@1.2.3.4:1080".to_string(),
-        ];
-        assert_eq!(
-            display_command("yt-dlp", &a),
-            "yt-dlp --proxy socks5://***@1.2.3.4:1080"
-        );
-        // 等号写法
-        let b = vec!["--proxy=http://alice:secret@proxy.local:8080".to_string()];
-        assert_eq!(
-            display_command("yt-dlp", &b),
-            "yt-dlp --proxy=http://***@proxy.local:8080"
-        );
-        // 无 scheme
-        assert_eq!(redact_proxy_userinfo("bob:pw@host"), "***@host");
-        // 无 userinfo：原样（path 里的 @ 不动）
-        assert_eq!(redact_proxy_userinfo("http://host/a@b"), "http://host/a@b");
     }
 
     #[test]

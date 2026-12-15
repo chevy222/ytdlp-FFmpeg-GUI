@@ -34,7 +34,6 @@ pub struct DownloadParams {
     pub out_dir: PathBuf,
     pub filename_template: String,
     pub embed_cover: bool,
-    pub proxy: Option<String>,
     pub cookies_file: Option<PathBuf>,
     pub sections: Option<(String, String)>,
     /// yt-dlp `--js-runtimes` 取值（如 `deno:C:\tools\deno.exe`）。
@@ -71,12 +70,17 @@ fn long_side_cap(short_side: u32) -> u32 {
     ((short_side as u64) * 16).div_ceil(9) as u32
 }
 
-/// 默认格式串（7 级回落 + 画质上限，短边语义，兼容竖屏；参考 download_video.bat）。
+/// 默认格式串（画质上限 + 短边语义，兼容竖屏）。
 ///
-/// 回落链：
-/// 1. H.264+AAC（直拷进 MP4）→ 2. H.264+best audio → 3. any codec+best audio
-/// 4. 单文件 ≤上限 → 5. 下载上限内 best video+best audio（触发后处理降分辨率）
-/// 6. 无上限 best video+best audio → 7. 无上限 best single
+/// 回落链只留三支：
+/// 1. `bv*+ba`：上限内最佳视频 + 最佳音频（编码偏好交给 `-S`，见下）；
+/// 2. `b`：站点不提供分离流时的单文件；
+/// 3. 下载高度硬上限内 `bv*+ba`（软上限内一档都没有时才放宽到这里）。
+///
+/// 曾经在头部硬写 `[vcodec*=avc]`，本意是"优先 H.264 好直拷 MP4"，实则是**硬过滤**：
+/// YouTube 的 avc1 只到 1080p，1440p 以上是 VP9/AV1，于是画质上限设 2K/4K 时
+/// 第一支已命中 1080 的 avc 并就此停手，永远拿不到更高分辨率。编码偏好属于
+/// "同等清晰度下怎么选"，该由排序串表达，不该写进筛选条件。
 ///
 /// 关键：用 `[height<=MAX_LONG][width<=MAX_LONG]` 同时限制两维，竖屏 1080×1920
 /// 也算 1080p（旧实现只用 `height<=max_h` 会把竖屏源排除到 480p）。
@@ -84,29 +88,30 @@ pub fn default_format(max_h: u32, max_dl_h: u32) -> String {
     let ml = long_side_cap(max_h);
     let mdl = long_side_cap(max_dl_h);
     format!(
-        "bv*[height<={ml}][width<={ml}][vcodec*=avc]+ba[acodec*=mp4a]/\
-         bv*[height<={ml}][width<={ml}][vcodec*=avc]+ba/\
-         bv*[height<={ml}][width<={ml}]+ba/\
+        "bv*[height<={ml}][width<={ml}]+ba/\
          b[height<={ml}][width<={ml}]/\
          bv*[height<={mdl}][width<={mdl}]+ba/\
          bv*+ba/b"
     )
 }
 
-/// 排序串（DL-03）。
-pub const SORT_SPEC: &str = "vcodec:h264,lang,quality,res,fps,acodec:aac,size,proto,ext";
+/// 排序串（DL-03）：先清晰度，后编码偏好。
+///
+/// `res` 必须排在 `vcodec` 之前：yt-dlp 的 ordered 字段里 `vcodec:h264` 是"上限"
+/// 语义，分值高于它的 av01/vp9 会被打进劣档——若排在最前，1080 的 h264 会压过
+/// 2160 的 av1，等于给分辨率封顶。放在 `res`/`fps` 之后，才是"同清晰度下偏好
+/// H.264"，与 `--merge-output-format mp4` 的兼容目标一致。
+///
+/// `acodec:aac` 同理用于把 opus 压到 mp4a 之后（mp4 容器更认 m4a）。
+pub const SORT_SPEC: &str = "lang,quality,res,fps,vcodec:h264,acodec:aac,size,proto,ext";
 
 /// 构造 yt-dlp 下载参数（纯函数）。
 pub fn build_args(url: &str, p: &DownloadParams, cfg: &DownloadConfig) -> Vec<String> {
-    let mut args: Vec<String> = Vec::new();
-    // 忽略用户级/便携级 yt-dlp 配置：避免 config.txt 覆盖 -o/--proxy/--paths 等，
-    // 使 GUI 下载行为不确定、产物写到意外目录。
-    args.push("--ignore-config".into());
-    // 提取器缓存指到 EXE 同级（便携模式），默认会落到系统缓存目录造成外部残留。
-    if let Some(cd) = &p.cache_dir {
-        args.push("--cache-dir".into());
-        args.push(cd.to_string_lossy().into_owned());
-    }
+    let mut args: Vec<String> = crate::exec::ytdlp_common_args(
+        p.cache_dir.as_deref(),
+        p.js_runtime.as_deref(),
+        p.cookies_file.as_deref(),
+    );
     // 格式
     let format = match &p.format_id {
         Some(fid) if !fid.is_empty() => {
@@ -175,18 +180,6 @@ pub fn build_args(url: &str, p: &DownloadParams, cfg: &DownloadConfig) -> Vec<St
     // 不能再用全局 cfg.playlist 决定 --yes-playlist，否则父条目会把整个列表
     // 再下载一遍（同时各集条目也在下载）。
     args.push("--no-playlist".into());
-    // 代理
-    if let Some(proxy) = &p.proxy {
-        if !proxy.is_empty() {
-            args.push("--proxy".into());
-            args.push(proxy.clone());
-        }
-    }
-    // Cookie
-    if let Some(cf) = &p.cookies_file {
-        args.push("--cookies".into());
-        args.push(cf.to_string_lossy().into_owned());
-    }
     // 时间范围（DL-12）
     if let Some((start, end)) = &p.sections {
         args.push("--download-sections".into());
@@ -203,13 +196,6 @@ pub fn build_args(url: &str, p: &DownloadParams, cfg: &DownloadConfig) -> Vec<St
     args.push("--windows-filenames".into());
     args.push("--trim-filenames".into());
     args.push("120".into());
-    // JS 运行时（§3.6 依赖）：YouTube 组件必需，托管/配置的 deno 必须显式传入
-    if let Some(rt) = &p.js_runtime {
-        if !rt.is_empty() {
-            args.push("--js-runtimes".into());
-            args.push(rt.clone());
-        }
-    }
     // ffmpeg 位置（§3.6 依赖）：合并容器（--merge-output-format）、嵌入封面、
     // 时间范围裁剪（--download-sections，帮助里写明 "Needs ffmpeg"）、音轨提取
     // 都依赖 ffmpeg。yt-dlp 默认只在 PATH 与自身目录查找，托管模式下必须显式传入。
@@ -219,8 +205,6 @@ pub fn build_args(url: &str, p: &DownloadParams, cfg: &DownloadConfig) -> Vec<St
             args.push(ff.clone());
         }
     }
-    // 自定义 UA + Accept-Language：让请求更像真实浏览器，减少 bot 检测
-    args.extend(crate::exec::browser_headers());
     // 其他
     args.push("--no-warnings".into());
     // 注意：不加 `--ignore-errors` —— 它会让"下载/后处理失败"仍以退出码 0 结束，
@@ -386,26 +370,7 @@ fn file_newness(path: &Path) -> Option<std::time::SystemTime> {
     }
 }
 
-pub fn newest_media_since(dir: &Path, since: std::time::SystemTime) -> Option<PathBuf> {
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let path = e.path();
-            if !path.is_file() || !is_media_file(&path) {
-                continue;
-            }
-            if let Some(t) = file_newness(&path) {
-                if t >= since {
-                    files.push((t, path));
-                }
-            }
-        }
-    }
-    files.into_iter().max_by_key(|(t, _)| *t).map(|(_, p)| p)
-}
-
 /// 取消/失败共用的残留清理（§UL-06）：
-/// - `delete_completed=true`（取消）：删除本任务时间窗内新写的正式产物；
 /// - `false`（失败）：只删 `.part`/`.ytdl` 半成品，保留已成功落盘的文件。
 ///
 /// 只处理"修改时间不早于本次启动"（`started`）的文件：`--no-overwrites` 下重复
@@ -453,10 +418,6 @@ pub struct DownloadOutcome {
     /// 本次没有任何新下载，"产物"是 yt-dlp 报"已下载过"的既有文件。
     /// 调用方此时**不应**再对它做后处理（否则会原地重编码覆盖用户既有文件）。
     pub preexisting: bool,
-    /// 产物是"目录里新出现的最新一个媒体文件"（弱证据，非 yt-dlp 自报路径）。
-    /// 调用方不应据此做后处理，也不应把它当作本条目的产物路径落库 ——
-    /// 并发下载写同一个输出目录时，这个文件可能是别的任务的产物。
-    pub matched_by_scan: bool,
 }
 
 /// 执行下载（阻塞；逐行回调进度；取消置位后杀进程树）。
@@ -563,8 +524,9 @@ pub fn run_download(
     //    这里）→ Destination（未合并的单流/中间流）→ "已下载过"行；
     // 2) 这些路径都来自 yt-dlp 自己的输出，`--no-overwrites` 保证它不会去动既有文件，
     //    因此"存在即本次产物"（不叠加 mtime 判断：FAT/exFAT 时间戳粒度 2s 会误杀）；
-    // 3) 仅当上面一条路径都没解析到时才做目录扫描兜底，且只认 since 之后新增的**最新一个**
-    //    —— 绝不返回目录里用户原有的媒体文件（旧实现返回全部并取最旧的，会覆盖用户文件）。
+    // 3) 都没有时直接判失败。曾有一层"扫输出目录、取最新媒体文件"的兜底，
+    //    但那是弱证据（并发下载共用输出目录时可能是别人的产物），还会把
+    //    "失败"伪装成"疑似成功"。宁可明确报错，也不猜。
     let mut output_paths: Vec<PathBuf> = Vec::new();
     for path in extracted_paths
         .iter()
@@ -576,7 +538,7 @@ pub fn run_download(
     }
     output_paths.retain(|path| path.is_file());
     // --print-to-file 兜底：某些站点不产生 Destination/Merger 行时，
-    // yt-dlp 仍会把最终路径写入此文件。优先级高于目录扫描（更精确）。
+    // yt-dlp 仍会把最终路径写入此文件，比解析输出行更权威。
     if output_paths.is_empty() {
         if let Ok(bytes) = std::fs::read(&print_file) {
             for line in crate::exec::decode_text(&bytes).lines() {
@@ -588,16 +550,6 @@ pub fn run_download(
                     }
                 }
             }
-        }
-    }
-    // 目录扫描是**弱证据**：并发下载（默认并发 3）写同一个输出目录时，"本次之后
-    // 新增的最新一个媒体文件"完全可能是别人刚下完的产物。命中它只作提示，不落库、
-    // 不做后处理（见 DownloadOutcome::matched_by_scan 与调用方处理）。
-    let mut matched_by_scan = false;
-    if output_paths.is_empty() {
-        if let Some(found) = newest_media_since(&p.out_dir, started) {
-            matched_by_scan = true;
-            output_paths.push(found);
         }
     }
     if output_paths.is_empty() {
@@ -617,7 +569,7 @@ pub fn run_download(
     // 避免覆盖用户既有文件。判据必须锚在 `already_paths`：仅凭"没有 Merger/
     // Destination 行"会把 `--print-to-file` 兜底找到的**新产物**误判成已存在，
     // 从而悄悄跳过后处理。
-    let preexisting = !matched_by_scan
+    let preexisting = merged_paths.is_empty()
         && merged_paths.is_empty()
         && dest_paths.is_empty()
         && extracted_paths.is_empty()
@@ -625,7 +577,6 @@ pub fn run_download(
     Ok(DownloadOutcome {
         output_paths,
         preexisting,
-        matched_by_scan,
     })
 }
 
@@ -1026,7 +977,6 @@ mod tests {
             out_dir: PathBuf::from("D:/videos"),
             filename_template: "纯标题".into(),
             embed_cover: true,
-            proxy: Some("socks5://127.0.0.1:10808".into()),
             cookies_file: None,
             sections: None,
             js_runtime: None,
@@ -1059,11 +1009,21 @@ mod tests {
         // 长边上限 = 1080*16/9 ≈ 1920，同时限制 height 和 width（兼容竖屏）
         assert!(f.contains("height<=1920"), "{}", f);
         assert!(f.contains("width<=1920"), "{}", f);
-        // 7 级回落链的关键标记
-        assert!(f.contains("[vcodec*=avc]+ba[acodec*=mp4a]"), "{}", f);
+        // 编码偏好交给 -S，格式串里不得再硬过滤 avc（否则 1440p+ 永远取不到）
+        assert!(!f.contains("vcodec*=avc"), "{}", f);
         assert!(f.contains("bv*+ba/b"), "{}", f);
         let f = default_format(720, 2160);
         assert!(f.contains("height<=1280"), "{}", f); // 720*16/9=1280
+        // 2160 上限：长边 3840，供软上限落空时放宽
+        let f = default_format(2160, 2160);
+        assert!(f.contains("height<=3840"), "{}", f);
+    }
+
+    #[test]
+    fn sort_spec_puts_resolution_before_codec() {
+        let res = SORT_SPEC.find("res").expect("排序串应含 res");
+        let vcodec = SORT_SPEC.find("vcodec").expect("排序串应含 vcodec");
+        assert!(res < vcodec, "res 必须排在 vcodec 前：{SORT_SPEC}");
     }
 
     #[test]
@@ -1075,14 +1035,11 @@ mod tests {
         );
         let joined = args.join(" ");
         assert!(joined.contains("--format"));
-        // 7 级格式链：H.264+AAC 直拷优先，长边上限 1920 同时限制 width/height
-        assert!(
-            joined.contains("[vcodec*=avc]+ba[acodec*=mp4a]"),
-            "{}",
-            joined
-        );
+        // 格式链：清晰度由 -f 的上限管，编码偏好交给 -S（res 先于 vcodec）
+        assert!(!joined.contains("vcodec*=avc"), "{}", joined);
         assert!(joined.contains("height<=1920"), "{}", joined);
         assert!(joined.contains("width<=1920"), "{}", joined);
+        assert!(joined.contains("lang,quality,res,fps,vcodec:h264"), "{}", joined);
         assert!(joined.contains("--merge-output-format mp4"));
         assert!(joined.contains("--no-overwrites"));
         assert!(joined.contains("-N 4"));
@@ -1092,7 +1049,6 @@ mod tests {
         assert!(joined.contains("--file-access-retries 3"));
         assert!(joined.contains("--embed-thumbnail"));
         assert!(joined.contains("--no-playlist"));
-        assert!(joined.contains("--proxy socks5://127.0.0.1:10808"));
         assert!(joined.contains("--newline"));
         assert!(joined.ends_with("https://example.com/v"));
         // --ignore-errors 会让失败仍以 0 退出，不能加（否则失败被当成功）
@@ -1171,23 +1127,17 @@ mod tests {
     }
 
     #[test]
-    fn newest_media_since_only_returns_new_files() {
+    fn file_newness_sees_fresh_files_only() {
         let dir = tempfile::tempdir().unwrap();
-        // 已存在的旧文件（模拟"输出目录里用户原有的视频"）
         let old = dir.path().join("old.mp4");
         std::fs::write(&old, b"x").unwrap();
-        std::fs::write(dir.path().join("note.txt"), b"x").unwrap();
-        // 保证 new 的写入时间确实晚于 old（sleep 拉开先后；since 锚定在
-        // old 的实际时间戳上，不依赖 sleep 的亚秒精度）
         std::thread::sleep(std::time::Duration::from_millis(20));
         let since = file_newness(&old).unwrap() + std::time::Duration::from_millis(1);
         let new = dir.path().join("new.mp4");
         std::fs::write(&new, b"x").unwrap();
-        // 只返回本次之后新增的最新视频，绝不返回 old.mp4
-        assert_eq!(newest_media_since(dir.path(), since), Some(new.clone()));
-        // 没有任何新文件时返回 None（调用方据此判失败，而不是去动既有文件）
-        let since2 = file_newness(&new).unwrap() + std::time::Duration::from_millis(1);
-        assert_eq!(newest_media_since(dir.path(), since2), None);
+        // 取消清理只认"本次启动之后"的文件，既有文件不得被判为本次产物
+        assert!(file_newness(&new).unwrap() >= since);
+        assert!(file_newness(&old).unwrap() < since);
     }
 
     #[test]

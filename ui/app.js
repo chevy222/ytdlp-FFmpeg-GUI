@@ -635,6 +635,16 @@ function patchCountdown(id){
   if(!el){render();return;}
   el.textContent=S.cdSecs[id]+'s 后自动下载';
 }
+// 播放列表批量展开时，item:ready 可能与 list:changed 的列表拉取并发到达：
+// 此刻本地还没有这些 id，find 落空就会白丢倒计时（自动下载失效）。
+// 把找不到的 id 记下，等列表落地后再补一次；找到了但状态不是"已就绪"则丢弃。
+const pendingReady=new Set();
+function kickCountdown(id){
+  const it=S.items.find(i=>i.id===id);
+  if(it&&it.kind==='UrlTask'&&it.status==='Ready'){pendingReady.delete(id);startCountdown(id);return true;}
+  if(it)pendingReady.delete(id);else pendingReady.add(id);
+  return false;
+}
 function startCountdown(id){
   stopCountdown(id);
   let n=5; S.cdSecs[id]=n;
@@ -730,7 +740,7 @@ function openUrlModal(tool){
     if(!it){toast('未找到该工具的链接信息');return;}
     document.getElementById('urlTitle').textContent=it.name+' · 下载 / 检查地址';
     document.getElementById('urlBody').innerHTML=
-      urlRowHtml('下载地址（「下载/更新」用的就是这个包）',it.download_url,'uDownload')+
+      urlRowHtml('下载地址（「下载」用的就是这个包）',it.download_url,'uDownload')+
       urlRowHtml('构建页（查最新版本 / 手动挑文件）',it.check_url,'uCheck')+
       '<div style="font-size:12px;color:var(--ink-48);line-height:1.6">手动下载后：ffmpeg/ffprobe 解压取 bin\\ 里的 exe；把 exe 路径填到依赖页输入框并保存即可，之后程序优先使用这一份。</div>';
     document.getElementById('urlModal').classList.add('show');
@@ -748,7 +758,7 @@ function logLineHtml(txtRaw){
   let cls=''; let body=txt;
   if(txt.includes('失败')||txt.includes('错误')){cls='err';}
   if(/403|Forbidden/i.test(txt)){
-    body+='\n\n[提示] HTTP 403：站点拒绝了请求。YouTube 请先点"去登录"用内置登录保存 Cookie 后重试；或更换代理节点；或更新 yt-dlp。';
+    body+='\n\n[提示] HTTP 403：站点拒绝了请求。YouTube 请先点"去登录"用内置登录保存 Cookie 后重试；或检查网络与系统代理；或更新 yt-dlp。';
     cls='err';
   }
   return '<li class="'+cls+'">'+esc(body)+'</li>';
@@ -799,7 +809,7 @@ function openSettings(){
   INVOKE('get_config').then(c=>{S.config=c;S.configSaved=JSON.stringify(c);renderSetPage();document.getElementById('settingsModal').classList.add('show');}).catch(err=>toast(err));
 }
 function closeSettings(){
-  // 防呆：改了没保存就关闭（分流站点/代理不生效的最常见原因），确认后再丢
+  // 防呆：改了没保存就关闭（设置不生效的最常见原因），确认后再丢
   const changed=S.configSaved!=null && JSON.stringify(S.config)!==S.configSaved;
   if(!changed){document.getElementById('settingsModal').classList.remove('show');return;}
   askConfirm('设置有未保存的修改，确定关闭（修改将丢失）？').then(ok=>{
@@ -814,7 +824,7 @@ document.getElementById('setNav').addEventListener('click', e=>{
   document.querySelectorAll('#setNav button').forEach(x=>x.classList.toggle('on',x===b));
   renderSetPage();
 });
-function cfgRef(){return S.config||{download:{},transcode:{},general:{},dependencies:{},network:{}};}
+function cfgRef(){return S.config||{download:{},transcode:{},general:{},dependencies:{}};}
 
 function probeHw(){
   // 探测失败也要回填一个"全不支持"的结论并重画：原来只吞掉错误，
@@ -827,7 +837,7 @@ function probeHw(){
 
 function renderSetPage(){
   const c=cfgRef();
-  const d=c.download||{},t=c.transcode||{},g=c.general||{},dp=c.dependencies||{},n=c.network||{};
+  const d=c.download||{},t=c.transcode||{},g=c.general||{},dp=c.dependencies||{};
   const page=document.getElementById('setPage');
   const row=(k,inner,small)=>'<div class="set-row"><div class="k">'+k+(small?'<small>'+small+'</small>':'')+'</div><div class="v grow">'+inner+'</div></div>';
   const txt=(path,val,ph)=>'<input type="text" data-cfg="'+path+'" value="'+esc(val==null?'':val)+'" placeholder="'+esc(ph||'')+'">';
@@ -843,29 +853,18 @@ function renderSetPage(){
       : '<button class="btn sm" data-act="tool-dl" data-tool="'+key+'">下载</button>';
     return '<div class="set-row"><div class="k">'+label+'</div><div class="v grow"><div class="toolrow">'+
       txt('dependencies.'+key,dp[key],'留空 = 系统 PATH')+
+      '<button class="btn sm" data-act="tool-check" data-tool="'+key+'"'+(dl?' disabled':'')+'>检查</button>'+
       dlBtn+
-      '<button class="btn sm" data-act="tool-up" data-tool="'+key+'"'+(dl?' disabled':'')+'>更新</button>'+
       '<button class="btn sm" data-act="tool-urls" data-tool="'+key+'" title="查看/复制下载地址，下载慢可手动下载">链接</button></div></div></div>';
   };
 
   let h='';
   if(curPage==='deps'){
-    h+='<div class="set-hd">工具链（查找顺序：设置路径 → tools\\ → 系统 PATH；「下载」装到 tools\\ 并记住路径，「更新」只更新当前生效的那一份；下载慢可点「链接」复制地址手动下载）</div>';
+    h+='<div class="set-hd">工具链（查找顺序：设置路径 → tools\\ → 系统 PATH；「检查」只查询当前版本与远端最新版本，不下载；「下载」安装到 tools\\，或就地更新当前生效的那一份；下载慢可点「链接」复制地址手动下载。下载走系统网络设置：如需代理，请让代理软件接管系统代理）</div>';
     h+=toolRow('yt_dlp_path','yt-dlp 路径');
     h+=toolRow('ffmpeg_path','ffmpeg 路径');
     h+=toolRow('ffprobe_path','ffprobe 路径');
     h+=toolRow('deno_path','deno 路径');
-  } else if(curPage==='network'){
-    h+=row('代理地址',txt('network.proxy_url',n.proxy_url,'socks5://127.0.0.1:10808')+
-      '<div class="proto-tags"><span class="proto-hint">常用：</span>'+
-      '<button class="proto-tag" data-proxy-fill="http://127.0.0.1:7890" title="Clash 混合端口（HTTP/SOCKS5 通用）">Clash · 7890</button>'+
-      '<button class="proto-tag" data-proxy-fill="socks5://127.0.0.1:10808" title="V2RayN 默认 SOCKS 端口">V2RayN · 10808</button>'+
-      '<button class="proto-tag" data-proxy-fill="socks5://127.0.0.1:1080" title="Shadowsocks 默认 SOCKS 端口">SS · 1080</button>'+
-      '</div>','仅对站点分流中勾选的站点生效；留空 = 勾选站点用默认代理 socks5://127.0.0.1:10808（不是直连），其余站点一律直连');
-    const smap=n.site_proxy||{};
-    h+='<div class="set-hd">站点分流（勾选 = 走代理，其余直连）</div><div class="set-row"><div class="v grow">'+
-      '<div class="'+(Object.keys(smap).length?'site-list':'site-empty')+'" id="siteList">'+renderSiteList(smap)+'</div>'+
-      '<button class="site-add" id="btnSiteAdd">+ 添加站点</button></div></div>';
   } else if(curPage==='cookie'){
     h+='<div class="set-hd">内置登录（点站点打开登录窗；登录后点窗内"登录完成"保存 Cookie）</div>'+
       '<div class="set-row"><div class="v grow"><div class="btn-wrap">'+
@@ -924,13 +923,6 @@ function renderSetPage(){
   }
 }
 
-function renderSiteList(map){
-  const keys=Object.keys(map||{});
-  if(!keys.length)return '<div class="site-none">尚未配置站点分流<small>点击下方"添加站点"输入 HOST（如 bilibili.com），勾选 = 走代理</small></div>';
-  return keys.map(k=>'<div class="site-row"><span class="host">'+esc(k)+'</span>'+
-    '<label class="chk2"><input type="checkbox" data-site="'+esc(k)+'"'+(map[k]?' checked':'')+'>走代理</label>'+
-    '<button class="del" data-del-site="'+esc(k)+'">×</button></div>').join('');
-}
 function loadCookieList(){
   INVOKE('list_cookies').then(list=>{
     const el=document.getElementById('cookieList'); if(!el)return;
@@ -954,17 +946,6 @@ function bindSetEvents(){
     const evt=(el.type==='checkbox'||el.tagName==='SELECT')?'change':'input';
     el.addEventListener(evt,()=>applyCfgInput(el));
   });
-  // 常用代理端口快捷标签：填入输入框并同步进配置（点保存按钮统一落盘）
-  page.querySelectorAll('[data-proxy-fill]').forEach(b=>b.addEventListener('click',()=>{
-    const inp=page.querySelector('input[data-cfg="network.proxy_url"]');
-    if(!inp)return;
-    inp.value=b.dataset.proxyFill;
-    setCfg('network.proxy_url',inp.value);
-    toast('已填入 '+b.textContent.trim()+'，点"保存"生效');
-  }));
-  page.querySelectorAll('[data-del-site]').forEach(b=>b.addEventListener('click',()=>{
-    delete cfgRef().network.site_proxy[b.dataset.delSite]; renderSetPage();
-  }));
   // cookie 删除用事件委托（列表是异步加载的，直接绑定时元素还不存在）
   const cookieListEl=page.querySelector('#cookieList');
   if(cookieListEl)cookieListEl.addEventListener('click',e=>{
@@ -975,14 +956,22 @@ function bindSetEvents(){
       INVOKE('delete_cookie',{host}).then(()=>loadCookieList()).catch(err=>toast(err));
     });
   });
-  page.querySelectorAll('[data-act="tool-dl"],[data-act="tool-up"],[data-act="tool-cancel"]').forEach(b=>b.addEventListener('click',()=>{
+  page.querySelectorAll('[data-act="tool-check"]').forEach(b=>b.addEventListener('click',()=>{
+    const tool=b.dataset.tool;
+    const old=b.textContent;
+    b.disabled=true;b.textContent='检查中…';
+    INVOKE('check_tool',{tool})
+      .then(r=>toast(r.message||'检查完成'))
+      .catch(err=>toast(err))
+      .then(()=>{ if(b.isConnected){b.disabled=false;b.textContent=old;} });
+  }));
+  page.querySelectorAll('[data-act="tool-dl"],[data-act="tool-cancel"]').forEach(b=>b.addEventListener('click',()=>{
     const tool=b.dataset.tool;
     // 已是取消按钮 → 取消下载
     if(b.dataset.act==='tool-cancel'){
       INVOKE('cancel_tool_download',{tool}).then(()=>toast('已请求取消下载')).catch(err=>toast(err));
       return;
     }
-    const isUpdate=b.dataset.act==='tool-up';
     const row=b.closest('.toolrow');
     row.querySelectorAll('.btn:not([data-act="tool-urls"])').forEach(x=>{x.disabled=true;});
     b.disabled=false;
@@ -990,20 +979,19 @@ function bindSetEvents(){
     b.classList.add('danger');
     b.textContent='取消';
     S.toolDl[tool]={phase:'连接',percent:0};
-    INVOKE('download_tool',{tool,update:isUpdate})
+    INVOKE('download_tool',{tool})
       .then(async r=>{
-        if(!isUpdate){
-          try{
-            await queueConfigWrite(()=>INVOKE('save_dependency_path',{tool,path:r.path}));
-            S.config=S.config||{}; S.config.dependencies=S.config.dependencies||{};
-            S.config.dependencies[tool]=r.path;
-            const baseline=S.configSaved?JSON.parse(S.configSaved):JSON.parse(JSON.stringify(S.config));
-            baseline.dependencies=baseline.dependencies||{};
-            baseline.dependencies[tool]=r.path;
-            S.configSaved=JSON.stringify(baseline);
-          }catch(err){
-            toast('工具已装好，但路径未保存（'+err+'）：仍会使用 tools\\ 中的副本');
-          }
+        // 无论装到 tools\ 还是就地更新设置里的路径，都把真正生效的路径写回设置
+        try{
+          await queueConfigWrite(()=>INVOKE('save_dependency_path',{tool,path:r.path}));
+          S.config=S.config||{}; S.config.dependencies=S.config.dependencies||{};
+          S.config.dependencies[tool]=r.path;
+          const baseline=S.configSaved?JSON.parse(S.configSaved):JSON.parse(JSON.stringify(S.config));
+          baseline.dependencies=baseline.dependencies||{};
+          baseline.dependencies[tool]=r.path;
+          S.configSaved=JSON.stringify(baseline);
+        }catch(err){
+          toast('工具已装好，但路径未保存（'+err+'）：仍会使用 tools\\ 中的副本');
         }
         toast(r.message||('完成：'+r.path));
         delete S.toolDl[tool];
@@ -1012,17 +1000,6 @@ function bindSetEvents(){
       .catch(err=>{toast(err);delete S.toolDl[tool];renderSetPage();refreshDeps();});
   }));
   page.querySelectorAll('[data-act="tool-urls"]').forEach(b=>b.addEventListener('click',()=>openUrlModal(b.dataset.tool)));
-  page.querySelectorAll('[data-site]').forEach(b=>b.addEventListener('change',()=>{
-    const map=cfgRef().network.site_proxy||{}; map[b.dataset.site]=b.checked; cfgRef().network.site_proxy=map;
-  }));
-  const addSite=document.getElementById('btnSiteAdd');
-  if(addSite)addSite.addEventListener('click',()=>{
-    let h=prompt('输入站点（如 bilibili.com）'); if(!h)return;
-    // 自动从完整 URL 提取 host（去掉 scheme、www、路径）
-    h=h.trim().replace(/^https?:\/\//i,'').replace(/^www\./,'').replace(/[\/?#].*$/,'').trim();
-    if(!h)return;
-    const map=cfgRef().network.site_proxy||{}; map[h]=true; cfgRef().network.site_proxy=map; renderSetPage();
-  });
   const refresh=page.querySelector('[data-act="refresh-cookie"]');
   if(refresh)refresh.addEventListener('click',loadCookieList);
   page.querySelectorAll('[data-login-host]').forEach(b=>b.addEventListener('click',()=>{
@@ -1087,8 +1064,7 @@ function refreshDeps(){
 }
 function saveSettings(){
   // 保存前从 DOM 重新收集所有输入框的值，不依赖 input/change 事件实时同步——
-  // 用户在代理地址输入框粘贴后直接点"保存"，最后一次 input 事件可能尚未触发，
-  // 导致 S.config 里仍是旧值（空），而输入框里显示的新值没有被保存。
+  // 粘贴后直接点"保存"时，最后一次 input 事件可能尚未触发，S.config 里仍是旧值。
   document.querySelectorAll('#settingsModal [data-cfg]').forEach(el=>applyCfgInput(el));
   queueConfigWrite(()=>INVOKE('save_config',{config:S.config})).then(()=>{
     // 保存成功后同步基线，否则 closeSettings 会立刻误报"未保存修改"
@@ -1146,13 +1122,11 @@ async function init(){
     LISTEN('list:changed', async()=>{
       // 回调体内必须自带 try/catch：挂在外层 listen() 上的 catch 管不到这里，
       // list_items 一旦 reject，render 永不执行 —— 列表会永远停在旧数据
-      try{ applyList(await INVOKE('list_items_lite')); listSigCache=listSig(); render(); }
+      try{ applyList(await INVOKE('list_items_lite')); listSigCache=listSig(); render();
+           if(pendingReady.size)for(const id of [...pendingReady])kickCountdown(id); }
       catch(err){ toast('列表刷新失败：'+err); }
     }).then(un=>unlisteners.push(un)).catch(()=>{});
-    LISTEN('item:ready', e=>{
-      const it=S.items.find(i=>i.id===e.payload.id);
-      if(it&&it.kind==='UrlTask'&&it.status==='Ready')startCountdown(it.id);
-    }).then(un=>unlisteners.push(un)).catch(()=>{});
+    LISTEN('item:ready', e=>{ kickCountdown(e.payload.id); }).then(un=>unlisteners.push(un)).catch(()=>{});
     LISTEN('login:done', ()=>{
       // 后端按 host 统一重解析 NeedLogin 与已就绪（受限清晰度）条目，
       // 并发 list:changed / item:update 回推；前端不再逐条 retry。

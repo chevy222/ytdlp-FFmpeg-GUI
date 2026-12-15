@@ -151,8 +151,7 @@ pub struct UpdateInfo {
 ///
 /// 用系统 curl 发请求（与 tool_download 一致，避免 TLS 交叉编译问题）；
 /// 内部已隐藏控制台窗口，调用方只负责放到阻塞线程（A6）。
-/// `proxy`：应用代理（GitHub 常被墙，与工具链下载同口径；空串视为不走代理）。
-fn fetch_latest_release(proxy: &str) -> CmdResult<(String, String)> {
+fn fetch_latest_release() -> CmdResult<(String, String)> {
     let api_url = "https://api.github.com/repos/chevy222/ytdlp-FFmpeg-GUI/releases/latest";
     let mut cmd = std::process::Command::new("curl");
     cmd.args([
@@ -165,9 +164,6 @@ fn fetch_latest_release(proxy: &str) -> CmdResult<(String, String)> {
         "-H",
         "User-Agent: ytdlp-FFmpeg-GUI",
     ]);
-    if !proxy.trim().is_empty() {
-        cmd.args(["--proxy", proxy]);
-    }
     cmd.arg(api_url);
     ytdlp_core::exec::hide_console(&mut cmd);
     let output = cmd.output().map_err(|e| format!("无法调用 curl：{e}"))?;
@@ -207,20 +203,16 @@ pub async fn check_update(
     win: tauri::WebviewWindow,
 ) -> CmdResult<Option<UpdateInfo>> {
     ensure_main_window(&win)?;
-    let (enabled, proxy) = {
-        let state = app.state::<AppState>();
-        let c = state.config.lock();
-        (c.general.check_update, c.network.effective_proxy())
-    };
+    let state = app.state::<AppState>();
+    let enabled = state.config.lock().general.check_update;
     if !enabled {
         return Ok(None);
     }
     let current = env!("CARGO_PKG_VERSION").to_string();
-    // curl 最长 10s：必须离开 async worker（A6），并带上应用代理
-    let (tag, release_url) =
-        tauri::async_runtime::spawn_blocking(move || fetch_latest_release(proxy.as_str()))
-            .await
-            .map_err(|e| format!("检查更新任务异常：{e}"))??;
+    // curl 最长 10s：必须离开 async worker（A6）
+    let (tag, release_url) = tauri::async_runtime::spawn_blocking(fetch_latest_release)
+        .await
+        .map_err(|e| format!("检查更新任务异常：{e}"))??;
     if version_greater(&tag, &current) {
         Ok(Some(UpdateInfo {
             current_version: current,
@@ -238,22 +230,13 @@ pub async fn check_update(
 /// 前端在"启动时检查更新"旁边展示"当前 vX.Y.Z / 最新 vA.B.C"，让用户在
 /// 关闭自动检查时也能手动看到版本状态。查询失败时 latest_version 为空串。
 #[tauri::command]
-pub async fn get_version_info(
-    app: AppHandle,
-    win: tauri::WebviewWindow,
-) -> CmdResult<UpdateInfo> {
+pub async fn get_version_info(win: tauri::WebviewWindow) -> CmdResult<UpdateInfo> {
     ensure_main_window(&win)?;
-    let proxy = {
-        let state = app.state::<AppState>();
-        let c = state.config.lock();
-        c.network.effective_proxy()
-    };
     let current = env!("CARGO_PKG_VERSION").to_string();
-    // curl 最长 10s：离开 async worker（A6），并带应用代理
-    let fetched =
-        tauri::async_runtime::spawn_blocking(move || fetch_latest_release(proxy.as_str()))
-            .await
-            .unwrap_or_else(|_| Err("查询任务异常".into()));
+    // curl 最长 10s：离开 async worker（A6）
+    let fetched = tauri::async_runtime::spawn_blocking(fetch_latest_release)
+        .await
+        .unwrap_or_else(|_| Err("查询任务异常".into()));
     match fetched {
         Ok((tag, url)) => {
             let has_new = version_greater(&tag, &current);

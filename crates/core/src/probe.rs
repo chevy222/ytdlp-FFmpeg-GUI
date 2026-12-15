@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::config::NetworkConfig;
 use crate::exec::{decode_text, ChildGuard, Tool, ToolResolver};
 use crate::model::{AudioVolume, DownloadFormat, MediaMeta};
 use crate::Result;
@@ -56,12 +55,18 @@ pub struct LocalProbe {
 }
 
 /// 播放列表单集条目（DL-09 平铺）。
+///
+/// flat 模式不给每集的 `formats`，但**给标题与时长**——足够填列表并直接下载
+/// （默认格式不需要格式表）。把这些一并带出，展开时就无须为每一集再跑一次
+/// `yt-dlp -J`：几百集的合集原本要串行解析几十分钟，现在秒级入列。
 #[derive(Debug, Clone)]
 pub struct PlaylistEntry {
     pub url: String,
+    pub title: Option<String>,
+    pub duration: Option<f64>,
 }
 
-/// 组装 yt-dlp 公共参数（`-J` 家族共用）：extra 前缀 + js 运行时 + cookies + 代理 + URL。
+/// 组装 yt-dlp 公共参数（`-J` 家族共用）：extra 前缀 + js 运行时 + cookies + URL。
 /// 命令行展示（`display_command`）与 Command 构造共用这一份，保证日志与实际执行一致。
 ///
 /// js 运行时说明（§3.6/DL-14）：yt-dlp 的 YouTube 组件需要 JS 运行时，默认
@@ -72,33 +77,20 @@ fn ytdlp_args(
     resolver: &ToolResolver,
     url: &str,
     cookies_file: Option<&Path>,
-    network: &NetworkConfig,
     cache_dir: Option<&Path>,
     extra: &[&str],
 ) -> Vec<String> {
-    let mut args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
-    // 忽略用户级/便携级 yt-dlp 配置文件：否则 config.txt 可能覆盖 -o/--proxy/--paths
-    // 等关键参数，GUI 行为变得不确定（输出写到意外目录）。
-    args.push("--ignore-config".into());
-    // 提取器缓存指到 EXE 同级（便携模式），默认会落到系统缓存目录造成外部残留。
-    if let Some(cd) = cache_dir {
-        args.push("--cache-dir".into());
-        args.push(cd.to_string_lossy().into_owned());
-    }
-    if let Ok(deno) = resolver.resolve(Tool::Deno) {
-        args.push("--js-runtimes".into());
-        args.push(format!("deno:{}", deno.to_string_lossy()));
-    }
-    if let Some(cf) = cookies_file {
-        args.push("--cookies".into());
-        args.push(cf.to_string_lossy().into_owned());
-    }
-    if let Some(p) = network.resolve_proxy(url) {
-        args.push("--proxy".into());
-        args.push(p);
-    }
-    // 自定义 UA + Accept-Language：让请求更像真实浏览器，减少 bot 检测
-    args.extend(crate::exec::browser_headers());
+    // js 运行时：YouTube 组件必需，托管/配置的 deno 必须显式传入
+    let js_runtime = resolver
+        .resolve(Tool::Deno)
+        .ok()
+        .map(|p| format!("deno:{}", p.to_string_lossy()));
+    let mut args = crate::exec::ytdlp_common_args(
+        cache_dir,
+        js_runtime.as_deref(),
+        cookies_file,
+    );
+    args.extend(extra.iter().copied().map(str::to_string));
     args.push(url.to_string());
     args
 }
@@ -119,13 +111,12 @@ fn run_ytdlp_json(
     resolver: &ToolResolver,
     url: &str,
     cookies_file: Option<&Path>,
-    network: &NetworkConfig,
     cache_dir: Option<&Path>,
     extra: &[&str],
     cancel: Option<&Arc<AtomicBool>>,
     on_log: &mut dyn FnMut(String),
 ) -> std::result::Result<JsonRun, ProbeFailure> {
-    let args = ytdlp_args(resolver, url, cookies_file, network, cache_dir, extra);
+    let args = ytdlp_args(resolver, url, cookies_file, cache_dir, extra);
     on_log(crate::exec::display_command("yt-dlp", &args));
     let mut cmd = resolver.command(Tool::YtDlp).map_err(|e| ProbeFailure {
         kind: ProbeErrorKind::Failed,
@@ -218,7 +209,6 @@ pub fn probe_url(
     resolver: &ToolResolver,
     url: &str,
     cookies_file: Option<&Path>,
-    network: &NetworkConfig,
     cache_dir: Option<&Path>,
     playlist: bool,
     cancel: Option<&Arc<AtomicBool>>,
@@ -229,7 +219,6 @@ pub fn probe_url(
         resolver,
         url,
         cookies_file,
-        network,
         cache_dir,
         extra,
         cancel,
@@ -245,7 +234,7 @@ pub fn probe_url(
         }
         return Err(ProbeFailure {
             kind: ProbeErrorKind::Network,
-            message: "解析超时（超过 300 秒仍未返回元数据），可重试或检查网络/代理".into(),
+            message: "解析超时（超过 300 秒仍未返回元数据），可重试或检查网络".into(),
         });
     }
     if !run.success {
@@ -449,6 +438,12 @@ pub fn parse_ytdlp_json(text: &str) -> Result<UrlProbe> {
             }
             entries.push(PlaylistEntry {
                 url: raw.to_string(),
+                title: e["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                duration: e["duration"].as_f64(),
             });
         }
     }
@@ -792,8 +787,8 @@ mod tests {
         // flat-playlist：YouTube 的 `url` 是干净的 watch URL；部分 extractor 只给
         // 裸 ID，此时退回 webpage_url；两者都不是完整 URL 的条目跳过并计数。
         let text = r#"{"_type":"playlist","playlist_count":3,"entries":[
-          {"url":"https://www.youtube.com/watch?v=a"},
-          {"url":"abc123","webpage_url":"https://www.douyin.com/video/abc123"},
+          {"url":"https://www.youtube.com/watch?v=a","title":"第一集","duration":123.5},
+          {"url":"abc123","webpage_url":"https://www.douyin.com/video/abc123","title":"  "},
           {"url":"bc456"},
           {"webpage_url":""}
         ]}"#;
@@ -801,6 +796,12 @@ mod tests {
         assert!(p.is_playlist);
         assert_eq!(p.entries.len(), 2);
         assert_eq!(p.entries[0].url, "https://www.youtube.com/watch?v=a");
+        // 标题/时长随条目带出：展开时不必再为每集跑一次 yt-dlp
+        assert_eq!(p.entries[0].title.as_deref(), Some("第一集"));
+        assert_eq!(p.entries[0].duration, Some(123.5));
+        // 空白标题归一为 None（前端回退显示 URL）
+        assert_eq!(p.entries[1].title, None);
+        assert_eq!(p.entries[1].duration, None);
         assert_eq!(p.entries[1].url, "https://www.douyin.com/video/abc123");
         assert_eq!(p.skipped_entries, 2);
     }
