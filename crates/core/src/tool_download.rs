@@ -12,7 +12,8 @@
 //! 下载源（Windows x86_64）：
 //! - yt-dlp.exe：https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
 //! - ffmpeg/ffprobe：https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
-//!   （303 跳转到当版 `packages/ffmpeg-<ver>-essentials_build.zip`；两工具同包各取所需）
+//!   （303 跳转到当版 `packages/ffmpeg-<ver>-essentials_build.zip`；两工具同包：
+//!   下载任一个都整包重下、两个一起装）
 //! - deno.exe：https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
 //!
 //! SHA-256：yt-dlp / deno 有 `.sha256` 旁路文件；gyan.dev 没有 → ffmpeg/ffprobe
@@ -59,6 +60,34 @@ impl ToolKind {
             "ffprobe_path" => Some(Self::Ffprobe),
             "deno_path" => Some(Self::Deno),
             _ => None,
+        }
+    }
+
+    /// 依赖页 data-tool 键（配置键名），与 [`Self::from_config_key`] 互逆。
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::YtDlp => "yt_dlp_path",
+            Self::Ffmpeg => "ffmpeg_path",
+            Self::Ffprobe => "ffprobe_path",
+            Self::Deno => "deno_path",
+        }
+    }
+
+    /// 同包伙伴：ffmpeg 与 ffprobe 出自同一个 zip，下载任一个都把另一个一并装上。
+    pub fn bundle_mate(self) -> Option<Self> {
+        match self {
+            Self::Ffmpeg => Some(Self::Ffprobe),
+            Self::Ffprobe => Some(Self::Ffmpeg),
+            _ => None,
+        }
+    }
+
+    /// 下载占位/取消键：同包工具共用一个（不能同时下两份同一个 zip）。
+    pub fn bundle_key(self) -> &'static str {
+        match self {
+            Self::Ffmpeg | Self::Ffprobe => "ffmpeg",
+            Self::YtDlp => "yt_dlp",
+            Self::Deno => "deno",
         }
     }
 
@@ -158,6 +187,47 @@ impl ToolKind {
 pub struct DownloadedTool {
     pub path: PathBuf,
     pub remote_sha256: Option<String>,
+}
+
+/// 一次下载的落地目标：工具 + 它要装到的绝对路径。
+#[derive(Debug, Clone)]
+pub struct InstallTarget {
+    pub kind: ToolKind,
+    pub dest: PathBuf,
+}
+
+/// 工具下载进度：阶段名 + 百分比；总大小未知时百分比为 None，改给字节数与速度。
+#[derive(Debug, Clone, Copy)]
+pub struct ToolProgress {
+    pub phase: &'static str,
+    /// 0..=1；HEAD 拿不到 `content-length` 时为 None（前端改显示"已下载 xx MB · 速度"）
+    pub percent: Option<f32>,
+    /// 已落盘字节数（仅"下载"阶段有意义）
+    pub downloaded: u64,
+    /// 估算速度，字节/秒（仅"下载"阶段）
+    pub speed_bps: u64,
+}
+
+impl ToolProgress {
+    /// 下载之外的阶段只有百分比。
+    fn phase(phase: &'static str, percent: f32) -> Self {
+        Self {
+            phase,
+            percent: Some(percent),
+            downloaded: 0,
+            speed_bps: 0,
+        }
+    }
+
+    /// 下载阶段：百分比未知时传 None。
+    fn downloading(percent: Option<f32>, downloaded: u64, speed_bps: u64) -> Self {
+        Self {
+            phase: "下载",
+            percent,
+            downloaded,
+            speed_bps,
+        }
+    }
 }
 
 /// 单个工具的安装指纹：上一次由本程序安装到的位置 + 当时远端产物的 SHA-256。
@@ -446,33 +516,40 @@ impl ToolDownloader {
         parse_checksum(kind, &String::from_utf8_lossy(&output.stdout))
     }
 
-    /// 下载并安装到 `dest`（目标文件绝对路径：`tools\<工具名>` 或设置里填的位置）。
-    /// `on_progress(phase, percent)`：phase 为"下载/校验/解压/安装"等阶段名。
+    /// 下载并安装：`targets[0]` 是主工具（决定下载源与校验方式），其余须是它的
+    /// 同包伙伴（ffmpeg ↔ ffprobe）——同一个包只下一次，各自激活到自己的目标路径。
+    /// `on_progress`：阶段与百分比（总大小未知时给已下载字节数与速度）。
     pub fn download(
         &self,
-        kind: ToolKind,
-        dest: &Path,
-        on_progress: &mut dyn FnMut(String, f32),
-    ) -> Result<DownloadedTool, String> {
+        targets: &[InstallTarget],
+        on_progress: &mut dyn FnMut(ToolProgress),
+    ) -> Result<Vec<DownloadedTool>, String> {
+        let primary = targets.first().ok_or("内部错误：没有安装目标")?.kind;
+        // 只有主工具的同包伙伴才能搭车（同一个 zip 里各取所需）
+        if targets[1..].iter().any(|t| primary.bundle_mate() != Some(t.kind)) {
+            return Err("内部错误：非同包工具不能一起安装".into());
+        }
         // 目标目录可能是托管 `tools\`，也可能是用户自填位置 → 提前建好并尽早报错
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("创建目标目录失败：{e}"))?;
+        for t in targets {
+            if let Some(dir) = t.dest.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("创建目标目录失败：{e}"))?;
+            }
         }
         std::fs::create_dir_all(&self.temp_dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
 
-        let (raw, verify_zip) = self.download_artifact(kind, on_progress)?;
+        let (raw, verify_zip) = self.download_artifact(primary, on_progress)?;
         // 下载残包 + 解压产物的兜底清理（成功/失败/panic 统一由 Drop 处理）
         let mut guard = TempArtifactGuard::default();
         guard.arm(&raw);
 
-        on_progress("校验".into(), 0.0);
+        on_progress(ToolProgress::phase("校验", 0.0));
         let digest = sha256_hex(&raw).map_err(|e| format!("计算 SHA-256 失败：{e}"))?;
         // 期望值：有 `.sha256` 旁路文件的工具（yt-dlp / deno），取不到期望值 = 硬失败，
         // 绝不"空即放行"——否则攻击者只要让那一次 .sha256 请求失败（403 限流 / DNS /
         // 404）就能让整步校验静默跳过。ffmpeg/ffprobe 的 sha_url() 本身为 None（设计如此，
         // 由 release-version feed 兜底），不在此列。
-        let want = match kind.sha_url() {
-            Some(_) => self.remote_sha(kind).ok_or_else(|| {
+        let want = match primary.sha_url() {
+            Some(_) => self.remote_sha(primary).ok_or_else(|| {
                 "SHA-256 校验：无法获取远端期望值（网络失败/限流），拒绝安装".to_string()
             })?,
             None => String::new(),
@@ -484,33 +561,44 @@ impl ToolDownloader {
                 &digest[..16]
             ));
         }
-        on_progress("校验".into(), 1.0);
+        on_progress(ToolProgress::phase("校验", 1.0));
 
         // 解压或直取
         if verify_zip {
-            let suffix = kind
-                .zip_entry_suffix()
-                .ok_or_else(|| "内部错误：zip 型工具缺少目标条目后缀".to_string())?;
-            on_progress("解压".into(), 0.0);
-            let extracted = self.extract_from_zip(&raw, suffix)?;
-            guard.arm(&extracted);
-            on_progress("解压".into(), 1.0);
-            self.activate(&extracted, dest, on_progress)?;
+            on_progress(ToolProgress::phase("解压", 0.0));
+            let mut extracted = Vec::with_capacity(targets.len());
+            for t in targets {
+                let suffix = t
+                    .kind
+                    .zip_entry_suffix()
+                    .ok_or_else(|| "内部错误：zip 型工具缺少目标条目后缀".to_string())?;
+                let file = self.extract_from_zip(&raw, suffix)?;
+                guard.arm(&file);
+                extracted.push(file);
+            }
+            on_progress(ToolProgress::phase("解压", 1.0));
+            for (t, src) in targets.iter().zip(&extracted) {
+                self.activate(src, &t.dest, on_progress)?;
+            }
         } else {
-            self.activate(&raw, dest, on_progress)?;
+            self.activate(&raw, &targets[0].dest, on_progress)?;
         }
-        on_progress("完成".into(), 1.0);
-        Ok(DownloadedTool {
-            path: dest.to_path_buf(),
-            remote_sha256: if want.is_empty() { None } else { Some(want) },
-        })
+        on_progress(ToolProgress::phase("完成", 1.0));
+        let remote_sha256 = if want.is_empty() { None } else { Some(want) };
+        Ok(targets
+            .iter()
+            .map(|t| DownloadedTool {
+                path: t.dest.clone(),
+                remote_sha256: remote_sha256.clone(),
+            })
+            .collect())
     }
 
     /// 下载原始文件到 temp，返回 (路径, 是否为 zip)。
     fn download_artifact(
         &self,
         kind: ToolKind,
-        on_progress: &mut dyn FnMut(String, f32),
+        on_progress: &mut dyn FnMut(ToolProgress),
     ) -> Result<(PathBuf, bool), String> {
         let is_zip = kind.zip_entry_suffix().is_some();
         let ext = if is_zip { "zip" } else { "bin" };
@@ -524,9 +612,9 @@ impl ToolDownloader {
         ));
         let url = kind.url();
         // 先问总大小：拿不到（CDN 不给 content-length）时进度退化为阶段提示，不影响下载
-        let total = self.remote_size(url);
+        let total = self.remote_size(url).filter(|t| *t > 0);
 
-        on_progress("连接".into(), 0.0);
+        on_progress(ToolProgress::phase("连接", 0.0));
         // 用系统 curl（Windows 10+ 自带 curl.exe）下载，避免 TLS 库交叉编译问题。
         // 超时/重试必须显式给：curl 默认不设总时长上限，对端半死时这条命令会一直挂着，
         // 用户只能点"取消"（而且工具下载的取消是轮询实现，依赖这里的 try_wait 循环）。
@@ -554,10 +642,15 @@ impl ToolDownloader {
             .stderr(std::process::Stdio::piped());
         crate::exec::hide_console(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| format!("无法调用 curl：{e}"))?;
-        // curl -sS 自身不输出进度，这里按已写入的字节数估算百分比上报，
+        // curl -sS 自身不输出进度，这里按已写入的字节数估算进度上报，
         // 否则整个下载过程前端只能停在 0%（大文件动辄几分钟）。
-        on_progress("下载".into(), 0.0);
+        on_progress(ToolProgress::downloading(total.map(|_| 0.0), 0, 0));
         let mut last_pct = 0.0f32;
+        let mut last_done = 0u64;
+        let mut last_tick = std::time::Instant::now();
+        let mut last_report = std::time::Instant::now();
+        // 瞬时速度噪声大（150ms 采样），指数平滑后再给前端
+        let mut speed_ema = 0.0f64;
         // 轮询等待 + 检查取消标志（点"取消"则 kill）
         loop {
             if let Some(flag) = &self.cancel {
@@ -568,13 +661,35 @@ impl ToolDownloader {
                     return Err("已取消".to_string());
                 }
             }
-            if let Some(total) = total.filter(|t| *t > 0) {
-                let done = std::fs::metadata(&raw).map(|m| m.len()).unwrap_or(0);
-                let pct = (done as f64 / total as f64).min(1.0) as f32;
-                // 限流：每前进 1% 才上报一次，避免 150ms 一条事件打爆前端
-                if pct - last_pct >= 0.01 {
-                    last_pct = pct;
-                    on_progress("下载".into(), pct);
+            let now = std::time::Instant::now();
+            let done = std::fs::metadata(&raw).map(|m| m.len()).unwrap_or(0);
+            let dt = now.duration_since(last_tick).as_secs_f64();
+            last_tick = now;
+            if done > last_done && dt > 0.0 {
+                let inst = (done - last_done) as f64 / dt;
+                speed_ema = if speed_ema <= 0.0 {
+                    inst
+                } else {
+                    speed_ema * 0.7 + inst * 0.3
+                };
+                last_done = done;
+            }
+            match total {
+                Some(total) => {
+                    let pct = (done as f64 / total as f64).min(1.0) as f32;
+                    // 限流：每前进 1% 才上报一次，避免 150ms 一条事件打爆前端
+                    if pct - last_pct >= 0.01 {
+                        last_pct = pct;
+                        on_progress(ToolProgress::downloading(Some(pct), done, speed_ema as u64));
+                    }
+                }
+                // 总大小未知（HEAD 拿不到 content-length）：百分比无从算起，
+                // 改报"已下载字节数 + 速度"，约每 0.4s 一条
+                None => {
+                    if now.duration_since(last_report) >= std::time::Duration::from_millis(400) {
+                        last_report = now;
+                        on_progress(ToolProgress::downloading(None, done, speed_ema as u64));
+                    }
                 }
             }
             match child
@@ -604,14 +719,14 @@ impl ToolDownloader {
         }
         // 与声明大小对账：curl 已能识别截断（exit 18），这里只是把不一致留个痕迹，
         // 便于事后判断"包坏了"还是"网络断了"
-        if let Some(total) = total.filter(|t| *t > 0) {
+        if let Some(total) = total {
             if done != total {
                 crate::log::warn(format!(
                     "{url} 实收 {done} 字节，声明 {total} 字节（按已下载内容继续，SHA-256 仍会校验）"
                 ));
             }
         }
-        on_progress("下载".into(), 1.0);
+        on_progress(ToolProgress::downloading(total.map(|_| 1.0), done, speed_ema as u64));
         Ok((raw, is_zip))
     }
 
@@ -667,9 +782,9 @@ impl ToolDownloader {
         &self,
         src: &Path,
         dest: &Path,
-        on_progress: &mut dyn FnMut(String, f32),
+        on_progress: &mut dyn FnMut(ToolProgress),
     ) -> Result<(), String> {
-        on_progress("安装".into(), 0.5);
+        on_progress(ToolProgress::phase("安装", 0.5));
         let dir = dest
             .parent()
             .ok_or_else(|| format!("无效的目标路径：{}", dest.display()))?;
@@ -690,7 +805,7 @@ impl ToolDownloader {
         for attempt in 0..5 {
             match std::fs::rename(&tmp, dest) {
                 Ok(()) => {
-                    on_progress("安装".into(), 1.0);
+                    on_progress(ToolProgress::phase("安装", 1.0));
                     return Ok(());
                 }
                 Err(e) => {
@@ -852,6 +967,26 @@ mod tests {
         );
         assert_eq!(ToolKind::from_config_key("deno_path"), Some(ToolKind::Deno));
         assert_eq!(ToolKind::from_config_key("nope"), None);
+    }
+
+    #[test]
+    fn bundle_mates_share_one_package() {
+        assert_eq!(ToolKind::Ffmpeg.bundle_mate(), Some(ToolKind::Ffprobe));
+        assert_eq!(ToolKind::Ffprobe.bundle_mate(), Some(ToolKind::Ffmpeg));
+        assert_eq!(ToolKind::YtDlp.bundle_mate(), None);
+        assert_eq!(ToolKind::Deno.bundle_mate(), None);
+        // 同包共用一个占位/取消键：不能同时下两份同一个 zip
+        assert_eq!(ToolKind::Ffmpeg.bundle_key(), ToolKind::Ffprobe.bundle_key());
+        assert_ne!(ToolKind::Deno.bundle_key(), ToolKind::YtDlp.bundle_key());
+        // 配置键与 from_config_key 互逆
+        for k in [
+            ToolKind::YtDlp,
+            ToolKind::Ffmpeg,
+            ToolKind::Ffprobe,
+            ToolKind::Deno,
+        ] {
+            assert_eq!(ToolKind::from_config_key(k.config_key()), Some(k));
+        }
     }
 
     #[test]

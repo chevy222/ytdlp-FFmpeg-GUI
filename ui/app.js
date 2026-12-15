@@ -835,6 +835,94 @@ function probeHw(){
     .then(()=>{ if(curPage==='transcode')renderSetPage(); });
 }
 
+// ffmpeg 与 ffprobe 出自同一个安装包：点任一个的「下载」都会整包重下、两者一起更新，
+// 所以其中一个在下载时，另一个的「下载」按钮要禁用（后端也用同一个取消键兜底）。
+const TOOL_MATE={ffmpeg_path:'ffprobe_path',ffprobe_path:'ffmpeg_path'};
+function fmtBytes(n){
+  if(n==null||isNaN(n))return '';
+  const u=['B','KB','MB','GB'];let i=0,v=+n;
+  while(v>=1024&&i<u.length-1){v/=1024;i++;}
+  return (v>=100||i===0?Math.round(v):v.toFixed(1))+' '+u[i];
+}
+// 取消按钮上的进度文案：百分比未知（HEAD 拿不到总大小）时改显示"已下载 xx MB · 速度"
+function dlText(dl){
+  if(dl.phase==='检查中')return '检查中…';
+  const head='取消 '+(dl.phase||'下载');
+  if(dl.percent!=null)return head+' '+dl.percent+'%';
+  if(dl.bytes!=null)return head+' '+fmtBytes(dl.bytes)+(dl.speed?(' · '+fmtBytes(dl.speed)+'/s'):'');
+  return head;
+}
+// 一行工具的三个按钮（检查 / 下载·取消 / 链接）
+function toolBtnsHtml(key){
+  const dl=S.toolDl&&S.toolDl[key];
+  const mate=TOOL_MATE[key]&&S.toolDl&&S.toolDl[TOOL_MATE[key]];
+  let dlBtn;
+  if(dl&&dl.phase==='检查中')dlBtn='<button class="btn sm" disabled>检查中…</button>';
+  else if(dl)dlBtn='<button class="btn sm danger" data-act="tool-cancel" data-tool="'+key+'" title="'+esc(dlText(dl))+'">'+esc(dlText(dl))+'</button>';
+  else if(mate)dlBtn='<button class="btn sm" disabled title="与同包工具一起更新，完成后一并生效">'+(mate.phase==='检查中'?'同包检查中…':'同包下载中…')+'</button>';
+  else dlBtn='<button class="btn sm" data-act="tool-dl" data-tool="'+key+'">下载</button>';
+  return '<button class="btn sm" data-act="tool-check" data-tool="'+key+'"'+(dl?' disabled':'')+'>检查</button>'+dlBtn+
+    '<button class="btn sm" data-act="tool-urls" data-tool="'+key+'" title="查看/复制下载地址，下载慢可手动下载">链接</button>';
+}
+// 按 S.toolDl 原地刷新某一行的按钮（不整页重画：设置页输入框里可能有未保存的内容）
+function refreshToolActs(key){
+  const box=document.querySelector('.tool-acts[data-tool="'+CSS.escape(key)+'"]');
+  if(!box)return false;      // 设置页不在依赖子页
+  box.innerHTML=toolBtnsHtml(key);
+  bindToolBtns(box);
+  return true;
+}
+// 把工具真正生效的路径写回设置（点击的那个 + 同包一并安装的那个）
+async function saveToolPath(tool,path){
+  await queueConfigWrite(()=>INVOKE('save_dependency_path',{tool,path}));
+  S.config=S.config||{}; S.config.dependencies=S.config.dependencies||{};
+  S.config.dependencies[tool]=path;
+  const baseline=S.configSaved?JSON.parse(S.configSaved):JSON.parse(JSON.stringify(S.config));
+  baseline.dependencies=baseline.dependencies||{};
+  baseline.dependencies[tool]=path;
+  S.configSaved=JSON.stringify(baseline);
+}
+function bindToolBtns(scope){
+  scope.querySelectorAll('[data-act="tool-check"]').forEach(b=>b.addEventListener('click',()=>{
+    const tool=b.dataset.tool;
+    const old=b.textContent;
+    b.disabled=true;b.textContent='检查中…';
+    INVOKE('check_tool',{tool})
+      .then(r=>toast(r.message||'检查完成'))
+      .catch(err=>toast(err))
+      .then(()=>{ if(b.isConnected){b.disabled=false;b.textContent=old;} });
+  }));
+  scope.querySelectorAll('[data-act="tool-dl"],[data-act="tool-cancel"]').forEach(b=>b.addEventListener('click',()=>{
+    const tool=b.dataset.tool;
+    // 已是取消按钮 → 取消下载
+    if(b.dataset.act==='tool-cancel'){
+      INVOKE('cancel_tool_download',{tool}).then(()=>toast('已请求取消下载')).catch(err=>toast(err));
+      return;
+    }
+    // 后端先比对版本（可能直接"已是最新"返回），此时还没有进度可取消：按钮显示
+    // "检查中…"，真正开始下载后由 tool:progress 事件切成"取消 进度"
+    S.toolDl[tool]={phase:'检查中'};
+    refreshToolActs(tool);
+    if(TOOL_MATE[tool])refreshToolActs(TOOL_MATE[tool]);
+    INVOKE('download_tool',{tool})
+      .then(async r=>{
+        // 无论装到 tools\ 还是就地更新设置里的路径，都把真正生效的路径写回设置
+        //（同包一并安装的伙伴同样写回）
+        try{
+          await saveToolPath(tool,r.path);
+          if(r.mate)await saveToolPath(r.mate.tool,r.mate.path);
+        }catch(err){
+          toast('工具已装好，但路径未保存（'+err+'）：仍会使用 tools\ 中的副本');
+        }
+        toast(r.message||('完成：'+r.path));
+        delete S.toolDl[tool];
+        renderSetPage();refreshDeps();
+      })
+      .catch(err=>{toast(err);delete S.toolDl[tool];renderSetPage();refreshDeps();});
+  }));
+  scope.querySelectorAll('[data-act="tool-urls"]').forEach(b=>b.addEventListener('click',()=>openUrlModal(b.dataset.tool)));
+}
+
 function renderSetPage(){
   const c=cfgRef();
   const d=c.download||{},t=c.transcode||{},g=c.general||{},dp=c.dependencies||{};
@@ -846,21 +934,14 @@ function renderSetPage(){
   const chk=(path,val,label)=>'<label class="chk2"><input type="checkbox" data-cfg="'+path+'"'+(val?' checked':'')+'>'+label+'</label>';
   // 「下载中」状态存在 S.toolDl 而不是 DOM：设置页换子页/返回都会重建 DOM，
   // 状态只放 DOM 时按钮会变回"下载"，进度与取消入口一起消失（下载其实还在跑）
-  const toolRow=(key,label)=>{
-    const dl=S.toolDl&&S.toolDl[key];
-    const dlBtn=dl
-      ? '<button class="btn sm danger" data-act="tool-cancel" data-tool="'+key+'">取消 '+(dl.phase||'下载')+' '+(dl.percent||0)+'%</button>'
-      : '<button class="btn sm" data-act="tool-dl" data-tool="'+key+'">下载</button>';
-    return '<div class="set-row"><div class="k">'+label+'</div><div class="v grow"><div class="toolrow">'+
-      txt('dependencies.'+key,dp[key],'留空 = 系统 PATH')+
-      '<button class="btn sm" data-act="tool-check" data-tool="'+key+'"'+(dl?' disabled':'')+'>检查</button>'+
-      dlBtn+
-      '<button class="btn sm" data-act="tool-urls" data-tool="'+key+'" title="查看/复制下载地址，下载慢可手动下载">链接</button></div></div></div>';
-  };
+  const toolRow=(key,label)=>
+    '<div class="set-row"><div class="k">'+label+'</div><div class="v grow"><div class="toolrow">'+
+    txt('dependencies.'+key,dp[key],'留空 = 系统 PATH')+
+    '<span class="tool-acts" data-tool="'+key+'">'+toolBtnsHtml(key)+'</span></div></div></div>';
 
   let h='';
   if(curPage==='deps'){
-    h+='<div class="set-hd">工具链（查找顺序：设置路径 → tools\\ → 系统 PATH；「检查」只查询当前版本与远端最新版本，不下载；「下载」安装到 tools\\，或就地更新当前生效的那一份；下载慢可点「链接」复制地址手动下载。下载走系统网络设置：如需代理，请让代理软件接管系统代理）</div>';
+    h+='<div class="set-hd">工具链（查找顺序：设置路径 → tools\\ → 系统 PATH；「检查」只查询当前版本与远端最新版本，不下载；「下载」安装到 tools\\，或就地更新当前生效的那一份；下载慢可点「链接」复制地址手动下载。下载走系统网络设置：如需代理，请让代理软件接管系统代理。ffmpeg 与 ffprobe 出自同一个安装包：点任一个的「下载」都会整包重下、两者一起更新，下载期间另一个的「下载」按钮禁用）</div>';
     h+=toolRow('yt_dlp_path','yt-dlp 路径');
     h+=toolRow('ffmpeg_path','ffmpeg 路径');
     h+=toolRow('ffprobe_path','ffprobe 路径');
@@ -956,50 +1037,7 @@ function bindSetEvents(){
       INVOKE('delete_cookie',{host}).then(()=>loadCookieList()).catch(err=>toast(err));
     });
   });
-  page.querySelectorAll('[data-act="tool-check"]').forEach(b=>b.addEventListener('click',()=>{
-    const tool=b.dataset.tool;
-    const old=b.textContent;
-    b.disabled=true;b.textContent='检查中…';
-    INVOKE('check_tool',{tool})
-      .then(r=>toast(r.message||'检查完成'))
-      .catch(err=>toast(err))
-      .then(()=>{ if(b.isConnected){b.disabled=false;b.textContent=old;} });
-  }));
-  page.querySelectorAll('[data-act="tool-dl"],[data-act="tool-cancel"]').forEach(b=>b.addEventListener('click',()=>{
-    const tool=b.dataset.tool;
-    // 已是取消按钮 → 取消下载
-    if(b.dataset.act==='tool-cancel'){
-      INVOKE('cancel_tool_download',{tool}).then(()=>toast('已请求取消下载')).catch(err=>toast(err));
-      return;
-    }
-    const row=b.closest('.toolrow');
-    row.querySelectorAll('.btn:not([data-act="tool-urls"])').forEach(x=>{x.disabled=true;});
-    b.disabled=false;
-    b.dataset.act='tool-cancel';
-    b.classList.add('danger');
-    b.textContent='取消';
-    S.toolDl[tool]={phase:'连接',percent:0};
-    INVOKE('download_tool',{tool})
-      .then(async r=>{
-        // 无论装到 tools\ 还是就地更新设置里的路径，都把真正生效的路径写回设置
-        try{
-          await queueConfigWrite(()=>INVOKE('save_dependency_path',{tool,path:r.path}));
-          S.config=S.config||{}; S.config.dependencies=S.config.dependencies||{};
-          S.config.dependencies[tool]=r.path;
-          const baseline=S.configSaved?JSON.parse(S.configSaved):JSON.parse(JSON.stringify(S.config));
-          baseline.dependencies=baseline.dependencies||{};
-          baseline.dependencies[tool]=r.path;
-          S.configSaved=JSON.stringify(baseline);
-        }catch(err){
-          toast('工具已装好，但路径未保存（'+err+'）：仍会使用 tools\\ 中的副本');
-        }
-        toast(r.message||('完成：'+r.path));
-        delete S.toolDl[tool];
-        renderSetPage();refreshDeps();
-      })
-      .catch(err=>{toast(err);delete S.toolDl[tool];renderSetPage();refreshDeps();});
-  }));
-  page.querySelectorAll('[data-act="tool-urls"]').forEach(b=>b.addEventListener('click',()=>openUrlModal(b.dataset.tool)));
+  bindToolBtns(page);
   const refresh=page.querySelector('[data-act="refresh-cookie"]');
   if(refresh)refresh.addEventListener('click',loadCookieList);
   page.querySelectorAll('[data-login-host]').forEach(b=>b.addEventListener('click',()=>{
@@ -1140,15 +1178,21 @@ async function init(){
     LISTEN('cookies:changed', ()=>{ if(curPage==='cookie')loadCookieList(); }).then(un=>unlisteners.push(un)).catch(()=>{});
     LISTEN('tool:progress', e=>{
       const p=e.payload; if(!p||!p.tool)return;
-      const pct=Math.max(0,Math.min(100,Math.round((p.percent||0)*100)));
-      const phase=p.phase||'下载';
+      const prev=S.toolDl[p.tool];
+      const st={phase:p.phase||'下载'};
+      // percent 为 null = 总大小未知（HEAD 拿不到 content-length），改显示字节数与速度
+      if(p.percent!=null)st.percent=Math.max(0,Math.min(100,Math.round(p.percent*100)));
+      if(p.downloaded>0)st.bytes=p.downloaded;
+      if(p.speed>0)st.speed=p.speed;
       // 状态先落到 JS：设置页切子页再回来会重建 DOM，按钮是新的，
       // 只有从 state 回填才能继续显示"取消 + 进度"
-      S.toolDl[p.tool]={phase,percent:pct};
-      const cancelBtn=document.querySelector('.toolrow [data-tool="'+CSS.escape(p.tool)+'"][data-act="tool-cancel"]');
+      S.toolDl[p.tool]=st;
+      // 「检查中」→ 真正开始下载：按钮形态要从禁用的"检查中…"换成可点的"取消 进度"
+      if(!prev||prev.phase==='检查中'){ refreshToolActs(p.tool); return; }
+      const cancelBtn=document.querySelector('.tool-acts[data-tool="'+CSS.escape(p.tool)+'"] [data-act="tool-cancel"]');
       if(!cancelBtn)return;
-      cancelBtn.textContent='取消 '+phase+' '+pct+'%';
-      cancelBtn.title=phase+' '+pct+'%';
+      cancelBtn.textContent=dlText(st);
+      cancelBtn.title=dlText(st);
     }).then(un=>unlisteners.push(un)).catch(()=>{});
     // 关窗/刷新时解除监听，避免 WebView 重载后旧监听器堆积
     window.addEventListener('beforeunload', ()=>{ unlisteners.forEach(fn=>{ try{ fn(); }catch(_){} }); });

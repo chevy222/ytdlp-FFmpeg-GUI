@@ -133,8 +133,9 @@
   /* ===== 空态 ===== */
   .empty{display:none;flex-direction:column;align-items:center;justify-content:center;height:100%;text-align:center}
   .empty.show{display:flex}
-  .empty .emk{width:64px;height:64px;border-radius:20px;background:var(--ink);display:flex;align-items:center;justify-content:center;margin-bottom:22px}
-  .empty .emk svg{display:block}
+  /* 图标自带透明圆角，容器不能再垫深色底（否则圆与方框之间露出四个黑角） */
+  .empty .emk{width:64px;height:64px;margin-bottom:22px}
+  .empty .emk img{display:block;width:100%;height:100%}
   .empty .big{font-size:34px;font-weight:600;letter-spacing:-.8px;color:var(--ink)}
   .empty .hint{font-size:15px;color:var(--ink-48);margin-top:14px;line-height:24px;max-width:560px}
   .empty .acts{display:flex;gap:12px;margin-top:26px}
@@ -179,6 +180,7 @@
   .set-row .toolrow .btn.sm{padding:0 11px;white-space:nowrap;flex:none}
   /* 下载中按钮文字随阶段/百分比变化，定宽避免整行宽度抖动 */
   .set-row .toolrow .btn.sm[data-act="tool-cancel"]{min-width:126px;text-align:center}
+  .set-row .toolrow .tool-acts{display:inline-flex;align-items:center;gap:8px;flex:none}
   .set-row .chk2,.set-row .chk{display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;color:var(--ink-2);white-space:nowrap}
   .chk2 input,.chk input{accent-color:var(--pri);width:16px;height:16px;cursor:pointer}
   #versionInfo{font-size:12px;color:var(--ink-48);margin-left:8px}

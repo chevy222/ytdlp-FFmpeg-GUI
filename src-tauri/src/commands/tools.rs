@@ -8,7 +8,9 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use ytdlp_core::exec::{ToolResolver, ToolSource};
 use ytdlp_core::log;
-use ytdlp_core::tool_download::{installed_matches, InstalledIndex, ToolDownloader, ToolKind};
+use ytdlp_core::tool_download::{
+    installed_matches, InstallTarget, InstalledIndex, ToolDownloader, ToolKind, ToolProgress,
+};
 use ytdlp_core::transcode;
 
 /// 硬件编码器探测（TC-16）：QSV/NVENC/AMF 可用性，供设置页标注。
@@ -39,6 +41,16 @@ pub struct ToolInstallResult {
     pub version: Option<String>,
     /// 给用户看的一句话结论
     pub message: String,
+    /// 同包工具（ffmpeg ↔ ffprobe）一并安装后的生效路径：前端同样写回设置
+    pub mate: Option<ToolMateResult>,
+}
+
+/// 同包工具的安装结果（只带前端要写回设置的那一项）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolMateResult {
+    /// 配置键（`ffmpeg_path` / `ffprobe_path`）
+    pub tool: String,
+    pub path: String,
 }
 
 /// 依赖页「检查」结果：只读，不下载、不改设置。
@@ -65,8 +77,8 @@ pub struct ToolCheckResult {
 enum InstallPlan {
     /// 不需要下载，直接把结论返回前端
     Done(ToolInstallResult),
-    /// 需要下载并安装到该路径
-    Download(PathBuf),
+    /// 需要下载并安装到这些路径（主工具在前，同包伙伴在后）
+    Download(Vec<InstallTarget>),
 }
 
 /// 依赖页"链接"弹窗展示的地址（觉得下载慢时用户可手动下载）。
@@ -201,10 +213,15 @@ pub async fn download_tool(
     // 注册取消标志（前端点"取消"置 true）。同一工具不允许并发下载：
     // 用 try_register_cancel **原子**"判定并占用"——已存在即返回 None，
     // 避免 is_some()+register 之间两次并发调用都拿到同一 flag 各下载一份。
-    let cancel_key = format!("tool-dl-{tool}");
-    let flag = state
-        .try_register_cancel(&cancel_key)
-        .ok_or_else(|| "该工具正在下载中".to_string())?;
+    // 同包工具共用一个取消键：ffmpeg 与 ffprobe 是同一个安装包，不能同时下两份
+    let cancel_key = format!("tool-dl-{}", kind.bundle_key());
+    let flag = state.try_register_cancel(&cancel_key).ok_or_else(|| {
+        if kind.bundle_mate().is_some() {
+            "ffmpeg / ffprobe 正在下载中（同属一个安装包，不能同时下载两份）".to_string()
+        } else {
+            "该工具正在下载中".to_string()
+        }
+    })?;
     let dl = ToolDownloader::new(tools_dir.clone(), state.paths.temp_dir().join("tool_dl"));
     let ctx = ToolInstallCtx {
         app: &app,
@@ -260,47 +277,105 @@ fn install_blocking(
     tools_dir: &Path,
     key: &str,
 ) -> CmdResult<ToolInstallResult> {
-    let dest = match plan_download(dl, resolver, kind, tools_dir, key)? {
+    let targets = match plan_download(dl, resolver, kind, tools_dir, key)? {
         InstallPlan::Done(done) => return Ok(done),
-        InstallPlan::Download(dest) => dest,
+        InstallPlan::Download(targets) => targets,
     };
-    let existed = dest.is_file();
+    // 动词用"已更新/已安装"取决于下载前目标是否已存在，必须在激活前取
+    let existed: Vec<bool> = targets.iter().map(|t| t.dest.is_file()).collect();
     let tool_key = key.to_string();
-    let mut prog = |phase: String, pct: f32| {
+    let mut prog = |p: ToolProgress| {
         let _ = app.emit(
             "tool:progress",
-            serde_json::json!({ "tool": tool_key, "phase": phase, "percent": pct }),
+            serde_json::json!({
+                "tool": tool_key,
+                "phase": p.phase,
+                "percent": p.percent,
+                "downloaded": p.downloaded,
+                "speed": p.speed_bps,
+            }),
         );
     };
-    let done = dl.download(kind, &dest, &mut prog)?;
-    let version = ytdlp_core::exec::tool_version_at(kind.tool(), &done.path, resolver.tmp_dir());
+    let done = dl.download(&targets, &mut prog)?;
 
-    // 记下这次安装的远端产物指纹：下次「下载」靠它判断有没有新版本。
-    // load + record + save 走原子方法：两个工具并发"下载"时，
-    // 后写入者不会用陈旧索引把先写入者的指纹抹掉。
-    if let Some(sha) = &done.remote_sha256 {
-        if let Err(e) = InstalledIndex::record_install(tools_dir, key, &done.path, sha) {
-            log::warn(format!("安装指纹写入失败（只影响下次「下载」的判断）：{e}"));
+    // 逐个收尾：读版本、记指纹。ffmpeg/ffprobe 没有远端指纹可记，
+    // "有没有新版本"由 release-version 文本比对保证。
+    let mut parts = Vec::with_capacity(done.len());
+    let mut primary_version = None;
+    let mut mate = None;
+    for (i, ((t, d), existed)) in targets.iter().zip(&done).zip(existed).enumerate() {
+        let version = ytdlp_core::exec::tool_version_at(t.kind.tool(), &d.path, resolver.tmp_dir());
+        if let Some(sha) = &d.remote_sha256 {
+            // load + record + save 走原子方法：两个工具并发"下载"时，
+            // 后写入者不会用陈旧索引把先写入者的指纹抹掉。
+            if let Err(e) =
+                InstalledIndex::record_install(tools_dir, t.kind.config_key(), &d.path, sha)
+            {
+                log::warn(format!("安装指纹写入失败（只影响下次「下载」的判断）：{e}"));
+            }
+        }
+        let name = t.kind.tool().name();
+        let vs = version
+            .as_deref()
+            .map(|v| format!("（{v}）"))
+            .unwrap_or_default();
+        let verb = if existed { "已更新到" } else { "已安装到" };
+        parts.push(format!("{name}{vs}{verb} {}", d.path.display()));
+        if i == 0 {
+            primary_version = version;
+        } else {
+            mate = Some(ToolMateResult {
+                tool: t.kind.config_key().to_string(),
+                path: d.path.to_string_lossy().into_owned(),
+            });
         }
     }
-
-    let name = kind.tool().name();
-    let vs = version
-        .as_deref()
-        .map(|v| format!("（{v}）"))
-        .unwrap_or_default();
-    let verb = if existed { "已更新到" } else { "已安装到" };
     Ok(ToolInstallResult {
-        path: done.path.to_string_lossy().into_owned(),
-        version,
-        message: format!("{name}{vs}{verb} {}", done.path.display()),
+        path: done[0].path.to_string_lossy().into_owned(),
+        version: primary_version,
+        message: parts.join("；"),
+        mate,
     })
+}
+
+/// 目标选择：设置里填的路径 / `tools\` 托管副本 → 就地更新；
+/// 当前用的是系统 PATH 或根本没找到 → 装到 `tools\`（不越界改系统安装）。
+fn install_target(dl: &ToolDownloader, resolver: &ToolResolver, kind: ToolKind) -> PathBuf {
+    match resolver.resolve_with_source(kind.tool()) {
+        Ok((p, ToolSource::Configured)) | Ok((p, ToolSource::Managed)) => p,
+        _ => dl.target_path(kind),
+    }
+}
+
+/// 当前这一份是否已是最新：是则返回本地版本号（拿不到版本号时为空串）。
+/// 有版本号的（yt-dlp / deno / ffmpeg 系）比版本号；拿不到版本号的比远端产物指纹。
+fn current_version(
+    dl: &ToolDownloader,
+    resolver: &ToolResolver,
+    kind: ToolKind,
+    tools_dir: &Path,
+    key: &str,
+    target: &Path,
+) -> Option<String> {
+    if !target.is_file() {
+        return None;
+    }
+    let local = ytdlp_core::exec::tool_version_at(kind.tool(), target, resolver.tmp_dir());
+    let unchanged = match (&local, dl.latest_version(kind)) {
+        (Some(l), Some(remote)) => ytdlp_core::exec::versions_equal(l, &remote),
+        _ => {
+            let remote = dl.remote_sha(kind);
+            let index = InstalledIndex::load(tools_dir);
+            installed_matches(index.get(key), target, remote.as_deref())
+        }
+    };
+    unchanged.then(|| local.unwrap_or_default())
 }
 
 /// 「下载」的前置判断（联网的只有"查版本号"或"查产物指纹"一步）。
 ///
-/// 目标选择：设置里填的路径 / `tools\` 托管副本 → 就地更新；
-/// 当前用的是系统 PATH 或根本没找到 → 装到 `tools\`（不越界改系统安装）。
+/// ffmpeg 与 ffprobe 出自同一个包：任一需要更新都整包重下，两个一起装；
+/// 主工具已是最新但伙伴缺失/落后时同样要下（上次可能只装成了一个）。
 fn plan_download(
     dl: &ToolDownloader,
     resolver: &ToolResolver,
@@ -309,35 +384,34 @@ fn plan_download(
     key: &str,
 ) -> CmdResult<InstallPlan> {
     let name = kind.tool().name();
-    let managed = dl.target_path(kind);
-    let target = match resolver.resolve_with_source(kind.tool()) {
-        Ok((p, ToolSource::Configured)) | Ok((p, ToolSource::Managed)) => p,
-        _ => managed,
-    };
-    if target.is_file() {
-        let local = ytdlp_core::exec::tool_version_at(kind.tool(), &target, resolver.tmp_dir());
-        // 有版本号的（yt-dlp / deno）比版本号；没有版本号的（ffmpeg / ffprobe 滚动构建）比产物指纹
-        let unchanged = match (&local, dl.latest_version(kind)) {
-            (Some(l), Some(remote)) => ytdlp_core::exec::versions_equal(l, &remote),
-            _ => {
-                let remote = dl.remote_sha(kind);
-                let index = InstalledIndex::load(tools_dir);
-                installed_matches(index.get(key), &target, remote.as_deref())
-            }
-        };
-        if unchanged {
-            let vs = local
-                .as_deref()
-                .map(|v| format!("（{v}）"))
-                .unwrap_or_default();
+    let target = install_target(dl, resolver, kind);
+    if let Some(version) = current_version(dl, resolver, kind, tools_dir, key, &target) {
+        let mate_stale = kind.bundle_mate().is_some_and(|m| {
+            let mate_target = install_target(dl, resolver, m);
+            current_version(dl, resolver, m, tools_dir, m.config_key(), &mate_target).is_none()
+        });
+        if !mate_stale {
+            let vs = if version.is_empty() {
+                String::new()
+            } else {
+                format!("（{version}）")
+            };
             return Ok(InstallPlan::Done(ToolInstallResult {
                 path: target.to_string_lossy().into_owned(),
-                version: local,
+                version: if version.is_empty() { None } else { Some(version) },
                 message: format!("{name}{vs}已是最新，无需下载"),
+                mate: None,
             }));
         }
     }
-    Ok(InstallPlan::Download(target))
+    let mut targets = vec![InstallTarget { kind, dest: target }];
+    if let Some(m) = kind.bundle_mate() {
+        targets.push(InstallTarget {
+            kind: m,
+            dest: install_target(dl, resolver, m),
+        });
+    }
+    Ok(InstallPlan::Download(targets))
 }
 
 /// 取消进行中的工具下载（前端点"取消"按钮）。
@@ -348,7 +422,9 @@ pub fn cancel_tool_download(
     tool: String,
 ) -> CmdResult<()> {
     ensure_main_window(&win)?;
-    let key = format!("tool-dl-{tool}");
+    let kind = ToolKind::from_config_key(&tool).ok_or_else(|| format!("未知工具键：{tool}"))?;
+    // 与 download_tool 同一个键（同包工具共用）
+    let key = format!("tool-dl-{}", kind.bundle_key());
     if let Some(flag) = state.cancel_flag(&key) {
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     }

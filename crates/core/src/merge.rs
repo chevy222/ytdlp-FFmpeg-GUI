@@ -7,6 +7,8 @@
 //!   统一为各段最大值、音频 aac 48kHz 立体声）后再 concat 直拼
 //!
 //! 输出：MP4（默认）/MKV，`+faststart`；任务私有临时目录，结束清理（稳定性需求）。
+//! 产物补内嵌封面：拼接只映射主视频与音轨，封面流不会进产物，故收尾时把首个
+//! 带封面的源的封面流原样 copy 进去（不重编码）。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -552,6 +554,36 @@ pub fn run_merge(
                     }
                 }
             }
+            // 补内嵌封面：直拼与统一转码都只映射主视频/音轨，封面流不会进产物。
+            // 取首个带封面的源原样 copy；坏封面（尺寸无效）跳过，失败只记日志、保留产物。
+            if let Some((src, ci)) = params
+                .inputs
+                .iter()
+                .zip(&metas)
+                .find_map(|(p, m)| m.cover_stream_index.map(|ci| (p, ci)))
+            {
+                if crate::probe::cover_stream_usable(resolver, src, ci) {
+                    match attach_cover(
+                        resolver,
+                        &o,
+                        src,
+                        ci,
+                        &params.container,
+                        &tmp,
+                        cancel,
+                        &mut on_log,
+                    ) {
+                        Ok(n) => o = n,
+                        Err(CoreError::Cancelled) => {
+                            on_log("补封面已取消，清理输出".into());
+                            return Err(CoreError::Cancelled);
+                        }
+                        Err(e) => on_log(format!("补内嵌封面失败，保留合并产物：{e}")),
+                    }
+                } else {
+                    on_log("源内嵌封面不可用（尺寸无效），产物不带封面".into());
+                }
+            }
             guard.keep_out = true;
             on_log(format!("合并完成：{}", o.display()));
             Ok(o)
@@ -619,6 +651,114 @@ fn post_normalize(
         ))));
     }
     Ok(input.to_path_buf())
+}
+
+/// 补封面的 ffmpeg 参数（封装方式随容器而定）：
+/// - mp4：封面流按**绝对流索引**映射后原样 copy，并显式标回 `attached_pic`
+///   （它在输出里是第二条视频流，不标的话播放器会当成第二路视频）。
+/// - mkv：matroska 不保留视频流的 attached_pic（实测会落成一条普通视频轨），
+///   只能走真附件 `-attach <封面文件>`（调用方已先把封面落成 jpg）。
+fn cover_args(
+    video: &Path,
+    cover_src: &Path,
+    cover_idx: u32,
+    container: &str,
+    cover_file: Option<&Path>,
+    out: &Path,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-i".into(),
+        video.to_string_lossy().into_owned(),
+    ];
+    match cover_file {
+        Some(f) => args.extend([
+            "-map".into(),
+            "0".into(),
+            "-c".into(),
+            "copy".into(),
+            "-attach".into(),
+            f.to_string_lossy().into_owned(),
+            "-metadata:s:t".into(),
+            "mimetype=image/jpeg".into(),
+            "-metadata:s:t".into(),
+            "filename=cover.jpg".into(),
+        ]),
+        None => args.extend([
+            "-i".into(),
+            cover_src.to_string_lossy().into_owned(),
+            "-map".into(),
+            "0".into(),
+            "-map".into(),
+            format!("1:{cover_idx}"),
+            "-c".into(),
+            "copy".into(),
+            "-disposition:v:1".into(),
+            "attached_pic".into(),
+        ]),
+    }
+    // `-movflags` 只对 mp4/mov 系列封装有意义（与 post_normalize 同口径）
+    if container != "mkv" {
+        args.push("-movflags".into());
+        args.push("+faststart".into());
+    }
+    args.push("-y".into());
+    args.push(out.to_string_lossy().into_owned());
+    args
+}
+
+/// 合并产物补内嵌封面：封面 `-c copy` 原样封装（不重编码）。
+/// 中间文件写**任务私有临时目录**，成功后原子替换；失败由调用方决定是否保留产物。
+#[allow(clippy::too_many_arguments)]
+fn attach_cover(
+    resolver: &ToolResolver,
+    video: &Path,
+    cover_src: &Path,
+    cover_idx: u32,
+    container: &str,
+    task_tmp: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_log: &mut dyn FnMut(String),
+) -> Result<PathBuf> {
+    let ext = video.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    std::fs::create_dir_all(task_tmp)?;
+    let id = uuid::Uuid::new_v4();
+    let tmp = task_tmp.join(format!("cover_{id}.{ext}"));
+    // mkv 走真附件：先把源里的封面落成 jpg（与列表缩略图同一份提取逻辑）
+    let mut cover_file = None;
+    if container == "mkv" {
+        let f = task_tmp.join(format!("cover_src_{id}.jpg"));
+        let ok = crate::thumbs::extract_cover(
+            resolver,
+            cover_src,
+            &f,
+            Some(cover_idx as usize),
+            on_log,
+        )
+        .unwrap_or(false);
+        if !ok {
+            return Err(CoreError::Message("源封面提取失败，产物不带封面".into()));
+        }
+        cover_file = Some(f);
+    }
+    on_log(format!("补内嵌封面（取自 {}）…", cover_src.display()));
+    run_piped_progress(
+        resolver,
+        cover_args(video, cover_src, cover_idx, container, cover_file.as_deref(), &tmp),
+        &tmp,
+        cancel,
+        0.0,
+        &mut |_| {},
+        on_log,
+    )?;
+    // 原子替换：rename 直接覆盖（与 post_normalize 同一手法）
+    if let Err(e) = std::fs::rename(&tmp, video) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CoreError::Io(std::io::Error::other(format!(
+            "封面封装产物替换失败：{e}"
+        ))));
+    }
+    Ok(video.to_path_buf())
 }
 
 fn write_concat_list(path: &Path, inputs: &[PathBuf]) -> Result<()> {
@@ -792,6 +932,42 @@ mod tests {
         let a = output_path(&p).unwrap();
         std::fs::write(&a, b"x").unwrap();
         assert!(output_path(&p).is_err());
+    }
+
+    #[test]
+    fn cover_args_mp4_maps_stream_and_marks_attached_pic() {
+        let a = cover_args(
+            Path::new("merged.mp4"),
+            Path::new("src.mp4"),
+            2,
+            "mp4",
+            None,
+            Path::new("out.mp4"),
+        );
+        let joined = a.join(" ");
+        // 产物全流 copy + 封面按绝对索引映射，并标回 attached_pic
+        assert!(joined.contains("-map 0 -map 1:2"), "{joined}");
+        assert!(joined.contains("-c copy"), "{joined}");
+        assert!(joined.contains("-disposition:v:1 attached_pic"), "{joined}");
+        assert!(joined.contains("-movflags +faststart"), "{joined}");
+    }
+
+    #[test]
+    fn cover_args_mkv_uses_real_attachment() {
+        let a = cover_args(
+            Path::new("m.mkv"),
+            Path::new("s.mkv"),
+            2,
+            "mkv",
+            Some(Path::new("cover.jpg")),
+            Path::new("o.mkv"),
+        );
+        let joined = a.join(" ");
+        // mkv：真附件，不映射封面流、不加 faststart
+        assert!(joined.contains("-attach cover.jpg"), "{joined}");
+        assert!(joined.contains("-metadata:s:t mimetype=image/jpeg"), "{joined}");
+        assert!(!joined.contains("-map 1:"), "{joined}");
+        assert!(!joined.contains("faststart"), "{joined}");
     }
 
     #[test]
