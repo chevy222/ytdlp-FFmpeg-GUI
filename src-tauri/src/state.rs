@@ -138,6 +138,7 @@ impl AppState {
         ToolResolver::from_config(&deps)
             .with_tools_dir(self.paths.tools_dir())
             .with_deno_dir(self.paths.deno_cache_dir())
+            .with_tmp_dir(self.paths.child_temp_dir())
     }
 
     /// 注册取消标志并返回。

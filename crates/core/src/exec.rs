@@ -75,6 +75,10 @@ pub struct ToolResolver {
     /// deno 缓存目录（`DENO_DIR`）；登记后随每个受控子进程注入，yt-dlp 派生的
     /// deno 会继承该变量，避免默认写到用户系统缓存目录。
     deno_dir: Option<PathBuf>,
+    /// 子进程临时目录（`TMP`/`TEMP`/`TMPDIR`）。yt-dlp.exe 是 PyInstaller
+    /// onefile，启动时会把自身解压到 `GetTempPathW` 目录；注入后收进
+    /// `<exe 同级>\temp\child\`，不在用户系统 temp 留 `_MEI*`。
+    tmp_dir: Option<PathBuf>,
 }
 
 impl ToolResolver {
@@ -87,6 +91,7 @@ impl ToolResolver {
             deno: cfg.deno_path.as_ref().map(PathBuf::from),
             tools_dir: None,
             deno_dir: None,
+            tmp_dir: None,
         }
     }
 
@@ -101,6 +106,17 @@ impl ToolResolver {
     pub fn with_deno_dir(mut self, deno_dir: impl Into<PathBuf>) -> Self {
         self.deno_dir = Some(deno_dir.into());
         self
+    }
+
+    /// 显式指定子进程临时目录（TMP/TEMP/TMPDIR），随子进程环境注入。
+    pub fn with_tmp_dir(mut self, tmp_dir: impl Into<PathBuf>) -> Self {
+        self.tmp_dir = Some(tmp_dir.into());
+        self
+    }
+
+    /// 子进程临时目录（未登记时为 None）。
+    pub fn tmp_dir(&self) -> Option<&Path> {
+        self.tmp_dir.as_deref()
     }
 
     /// 解析工具可执行文件路径（不关心来源）。
@@ -157,7 +173,21 @@ impl ToolResolver {
         if let Some(deno_dir) = &self.deno_dir {
             cmd.env("DENO_DIR", deno_dir);
         }
+        if let Some(tmp_dir) = &self.tmp_dir {
+            apply_temp_env(&mut cmd, tmp_dir);
+        }
         Ok(cmd)
+    }
+}
+
+/// 把子进程的临时目录扳到指定位置：`TMP`/`TEMP` 供 Windows 的
+/// `GetTempPathW`（PyInstaller 解压 yt-dlp 自身就用它），`TMPDIR` 供
+/// Python `tempfile` 与非 Windows 分支。目录不存在时 `GetTempPathW`
+/// 会回落到系统 temp，故这里顺手确保它存在。
+fn apply_temp_env(cmd: &mut std::process::Command, dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    for key in ["TMP", "TEMP", "TMPDIR"] {
+        cmd.env(key, dir);
     }
 }
 
@@ -662,9 +692,13 @@ pub fn versions_equal(a: &str, b: &str) -> bool {
 /// 读取指定可执行文件的版本号（「更新」要读**目标文件自己**的版本，
 /// 而不是"当前解析到的那个"）。带 20 秒截止时间：损坏的 exe / 挂在网络盘的
 /// 文件会让"查个版本号"永久阻塞。
-pub fn tool_version_at(tool: Tool, path: &Path) -> Option<String> {
+pub fn tool_version_at(tool: Tool, path: &Path, tmp_dir: Option<&Path>) -> Option<String> {
     let mut cmd = Command::new(path);
     hide_console(&mut cmd);
+    // 版本探测同样会拉起 yt-dlp.exe（PyInstaller 自解压），临时目录一并收口
+    if let Some(dir) = tmp_dir {
+        apply_temp_env(&mut cmd, dir);
+    }
     cmd.arg(version_arg(tool));
     let out = run_capture_deadline(cmd, Duration::from_secs(20)).ok()?;
     let text = decode_text(&out.stdout);
@@ -678,7 +712,7 @@ pub fn tool_version_at(tool: Tool, path: &Path) -> Option<String> {
 
 /// 解析工具版本字符串（`-version` / `--version` 输出首行提取版本号）。
 pub fn tool_version(resolver: &ToolResolver, tool: Tool) -> Option<String> {
-    tool_version_at(tool, &resolver.resolve(tool).ok()?)
+    tool_version_at(tool, &resolver.resolve(tool).ok()?, resolver.tmp_dir())
 }
 
 /// yt-dlp 通用浏览器伪装参数（UA + Accept-Language）。
@@ -820,6 +854,19 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_temp_env_sets_three_vars() {
+        let dir = std::path::Path::new("/app/temp/child");
+        let mut cmd = std::process::Command::new("noop");
+        apply_temp_env(&mut cmd, dir);
+        let mut keys: Vec<String> = cmd
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["TEMP", "TMP", "TMPDIR"]);
+    }
     use tempfile::tempdir;
 
     #[test]

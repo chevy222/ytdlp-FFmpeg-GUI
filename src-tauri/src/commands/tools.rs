@@ -131,7 +131,7 @@ pub async fn check_tool(
                     }
                     .to_string(),
                 ),
-                ytdlp_core::exec::tool_version_at(kind.tool(), p),
+                ytdlp_core::exec::tool_version_at(kind.tool(), p, resolver.tmp_dir()),
             ),
             None => (None, None, None),
         };
@@ -273,7 +273,7 @@ fn install_blocking(
         );
     };
     let done = dl.download(kind, &dest, &mut prog)?;
-    let version = ytdlp_core::exec::tool_version_at(kind.tool(), &done.path);
+    let version = ytdlp_core::exec::tool_version_at(kind.tool(), &done.path, resolver.tmp_dir());
 
     // 记下这次安装的远端产物指纹：下次「下载」靠它判断有没有新版本。
     // load + record + save 走原子方法：两个工具并发"下载"时，
@@ -315,7 +315,7 @@ fn plan_download(
         _ => managed,
     };
     if target.is_file() {
-        let local = ytdlp_core::exec::tool_version_at(kind.tool(), &target);
+        let local = ytdlp_core::exec::tool_version_at(kind.tool(), &target, resolver.tmp_dir());
         // 有版本号的（yt-dlp / deno）比版本号；没有版本号的（ffmpeg / ffprobe 滚动构建）比产物指纹
         let unchanged = match (&local, dl.latest_version(kind)) {
             (Some(l), Some(remote)) => ytdlp_core::exec::versions_equal(l, &remote),

@@ -99,6 +99,24 @@ pub fn clear_temp_inner(state: &AppState) -> std::io::Result<usize> {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
         let path = e.path();
+        // child/ 是子进程的 TMP 目录（yt-dlp 自解压），任何任务都可能正在用它：
+        // 整目录绝不删，只在空闲时清空里面被强杀留下的 _MEI* 残骸。
+        if path == state.paths.child_temp_dir() {
+            if !busy {
+                if let Ok(inner) = std::fs::read_dir(&path) {
+                    for sub in inner.flatten() {
+                        let sub_path = sub.path();
+                        let _ = if sub_path.is_dir() {
+                            std::fs::remove_dir_all(&sub_path)
+                        } else {
+                            std::fs::remove_file(&sub_path)
+                        };
+                        removed += 1;
+                    }
+                }
+            }
+            continue;
+        }
         let skip = active.contains(&name)
             || (tool_dl_busy && name == "tool_dl")
             // 合并私有目录按登记精确豁免（run_merge_task 登记 / finish 前移除）

@@ -72,6 +72,16 @@ impl Paths {
         self.cache_dir().join("deno")
     }
 
+    /// 子进程临时目录（`<exe 同级>\temp\child\`）。
+    ///
+    /// yt-dlp.exe 是 PyInstaller onefile：每次运行会把自身解压到
+    /// `GetTempPathW` 给出的目录下（`%TEMP%\_MEIxxxxxx`，Windows 依次读
+    /// `TMP`/`TEMP`）。把子进程的 TMP/TEMP/TMPDIR 扳到这里，EXE 之外不留痕；
+    /// 被强杀时残留的 `_MEI*` 也落在本目录，随 `temp/` 一起清。
+    pub fn child_temp_dir(&self) -> PathBuf {
+        self.temp_dir().join("child")
+    }
+
     /// WebView2 用户数据目录（`<exe 同级>\webview\`）。主窗口与登录窗共享同一目录，
     /// 避免内核缓存/HTTP 缓存默认落到 `%LOCALAPPDATA%\<identifier>` 造成 EXE 之外残留。
     pub fn webview_data_dir(&self) -> PathBuf {
@@ -99,6 +109,7 @@ impl Paths {
             self.tools_dir(),
             self.cookies_dir(),
             self.cache_dir(),
+            self.child_temp_dir(),
             self.yt_dlp_cache_dir(),
             self.deno_cache_dir(),
             self.webview_data_dir(),
@@ -334,6 +345,12 @@ fn try_reserve(path: &Path) -> std::io::Result<bool> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn child_temp_dir_sits_under_temp() {
+        let p = Paths::from_root("/app");
+        assert_eq!(p.child_temp_dir(), Path::new("/app/temp/child"));
+    }
 
     #[test]
     fn paths_resolve_exe_relative_dirs() {
