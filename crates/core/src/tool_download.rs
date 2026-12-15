@@ -425,11 +425,6 @@ impl ToolDownloader {
         self.tools_dir.join(kind.exe_name())
     }
 
-    /// 该工具是否已经有托管副本。
-    pub fn is_installed(&self, kind: ToolKind) -> bool {
-        self.target_path(kind).is_file()
-    }
-
     /// 远端最新版本号（按工具的版本 feed 查询）。
     /// feed 取不到 / 网络失败返回 None（调用方回退指纹或按"需要更新"处理）。
     pub fn latest_version(&self, kind: ToolKind) -> Option<String> {

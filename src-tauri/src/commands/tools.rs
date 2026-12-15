@@ -37,9 +37,7 @@ pub async fn probe_hw_encoders(
 pub struct ToolInstallResult {
     /// 该工具当前生效的路径（「下载」成功后前端写回设置输入框）
     pub path: String,
-    /// 安装后（或当前）的版本号；工具不报版本时为 None
-    pub version: Option<String>,
-    /// 给用户看的一句话结论
+    /// 给用户看的一句话结论（含版本号）
     pub message: String,
     /// 同包工具（ffmpeg ↔ ffprobe）一并安装后的生效路径：前端同样写回设置
     pub mate: Option<ToolMateResult>,
@@ -53,23 +51,10 @@ pub struct ToolMateResult {
     pub path: String,
 }
 
-/// 依赖页「检查」结果：只读，不下载、不改设置。
+/// 依赖页「检查」结果：只读，不下载、不改设置。前端只展示一句话结论。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ToolCheckResult {
-    /// dependencies.* 配置键（与前端 data-tool 同名）
-    pub tool: String,
-    /// 显示名（yt-dlp / ffmpeg / …）
-    pub name: String,
-    /// 当前生效路径；未找到为 None
-    pub path: Option<String>,
-    /// 当前这一份的来源：设置路径 / tools\ / 系统 PATH
-    pub source: Option<String>,
-    pub local_version: Option<String>,
-    /// 远端最新版本；查询失败（网络）为 None
-    pub latest_version: Option<String>,
-    /// None = 远端不可查，无法判断
-    pub has_update: Option<bool>,
-    /// 给用户看的一句话结论
+    /// 给用户看的一句话结论（当前路径/来源/版本与远端对比都在其中）
     pub message: String,
 }
 
@@ -182,16 +167,7 @@ pub async fn check_tool(
                 }
             }
         }
-        Ok(ToolCheckResult {
-            tool,
-            name,
-            path,
-            source: source_label,
-            local_version,
-            latest_version,
-            has_update,
-            message,
-        })
+        Ok(ToolCheckResult { message })
     })
     .await
     .map_err(|e| format!("检查任务异常：{e}"))?
@@ -301,7 +277,6 @@ fn install_blocking(
     // 逐个收尾：读版本、记指纹。ffmpeg/ffprobe 没有远端指纹可记，
     // "有没有新版本"由 release-version 文本比对保证。
     let mut parts = Vec::with_capacity(done.len());
-    let mut primary_version = None;
     let mut mate = None;
     for (i, ((t, d), existed)) in targets.iter().zip(&done).zip(existed).enumerate() {
         let version = ytdlp_core::exec::tool_version_at(t.kind.tool(), &d.path, resolver.tmp_dir());
@@ -321,9 +296,7 @@ fn install_blocking(
             .unwrap_or_default();
         let verb = if existed { "已更新到" } else { "已安装到" };
         parts.push(format!("{name}{vs}{verb} {}", d.path.display()));
-        if i == 0 {
-            primary_version = version;
-        } else {
+        if i > 0 {
             mate = Some(ToolMateResult {
                 tool: t.kind.config_key().to_string(),
                 path: d.path.to_string_lossy().into_owned(),
@@ -332,7 +305,6 @@ fn install_blocking(
     }
     Ok(ToolInstallResult {
         path: done[0].path.to_string_lossy().into_owned(),
-        version: primary_version,
         message: parts.join("；"),
         mate,
     })
@@ -398,7 +370,6 @@ fn plan_download(
             };
             return Ok(InstallPlan::Done(ToolInstallResult {
                 path: target.to_string_lossy().into_owned(),
-                version: if version.is_empty() { None } else { Some(version) },
                 message: format!("{name}{vs}已是最新，无需下载"),
                 mate: None,
             }));
