@@ -689,7 +689,8 @@ pub fn browser_headers() -> Vec<String> {
     vec![
         "--user-agent".to_string(),
         crate::config::DEFAULT_USER_AGENT.to_string(),
-        "--add-header".to_string(),
+        // 文档选项名是复数 `--add-headers`；单数只靠 optparse 的无歧义前缀匹配才生效
+        "--add-headers".to_string(),
         format!("Accept-Language:{}", crate::config::DEFAULT_ACCEPT_LANGUAGE),
     ]
 }

@@ -3,6 +3,7 @@
 //! - 存储：`config/cookies/<host>.txt`（Netscape 格式，yt-dlp 直接可用）。
 //! - 匹配：精确 HOST → 站点级回退（父域/常见子域）→ X↔twitter 姊妹域名互退。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -35,8 +36,10 @@ impl CookieStore {
         Self { dir: dir.into() }
     }
 
-    fn host_file(&self, host: &str) -> PathBuf {
-        self.dir.join(format!("{}.txt", sanitize_host(host)))
+    /// 以"文件名主干"直接定位库文件（不再次归一）。
+    /// 归一后的键与磁盘文件名同形；迁移/兼容旧文件时也靠它精确取用。
+    fn file_for_key(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{}.txt", sanitize_host(key)))
     }
 
     /// 保存/覆盖某站点 cookie（Netscape 格式，原子写）。
@@ -44,14 +47,24 @@ impl CookieStore {
     /// 形态与 `paths::atomic_write_json` 保持同口径（`<正式名>.<随机>.tmp`）：
     /// 不加隐藏名前缀（Windows 上无意义），残留文件一眼能认出归属。
     pub fn save_host(&self, host: &str, cookies: Vec<CookieEntry>) -> Result<()> {
+        // 同站再登录只覆盖同名同域同路径的条目，其余保留：
+        // 归一后一个文件承载整站（含父域/姊妹域），整份覆盖会把上次登录的其他
+        // 子域 cookie 一并抹掉（如 .youtube.com 的 SID 被 www 登录写没）。
+        let key = site_key(host);
+        let existing = self.read_key(&key)?;
+        self.write_key(&key, &merge_cookie_entries(existing, cookies))
+    }
+
+    /// 原子写入某个键的库文件（调用方保证 entries 已合并）。
+    fn write_key(&self, key: &str, entries: &[CookieEntry]) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        let f = self.host_file(host);
+        let f = self.file_for_key(key);
         let tmp = f.with_file_name(format!(
             "{}.{}.tmp",
-            sanitize_host(host),
+            sanitize_host(key),
             uuid::Uuid::new_v4()
         ));
-        std::fs::write(&tmp, netscape_format(&cookies))?;
+        std::fs::write(&tmp, netscape_format(entries))?;
         // rename 失败（目标被占用，Windows 常见）时清掉 UUID 命名的 tmp，
         // 否则这些 .tmp 会在 cookies 目录里长期累积（与 atomic_write_json 同口径）。
         if let Err(e) = std::fs::rename(&tmp, &f) {
@@ -61,17 +74,22 @@ impl CookieStore {
         Ok(())
     }
 
-    /// 读取某站点 cookie（Netscape 格式）。
-    /// 用字节读 + [`decode_cookie_file`]：`read_to_string` 遇 GBK 会整段失败，
-    /// cookie 明明在却报"没有 cookie"（下载侧表现为"需要登录"）；而直接走
-    /// `exec::decode_text` 又会把"恰好是合法 UTF-8 的 GBK 字节"静默解成乱码。
-    pub fn load_host(&self, host: &str) -> Result<Vec<CookieEntry>> {
-        let f = self.host_file(host);
+    /// 读某个文件名主干对应的库文件（不做域名归一）。
+    fn read_key(&self, key: &str) -> Result<Vec<CookieEntry>> {
+        let f = self.file_for_key(key);
         if !f.exists() {
             return Ok(Vec::new());
         }
         let bytes = std::fs::read(f)?;
         Ok(netscape_parse(&decode_cookie_file(&bytes)))
+    }
+
+    /// 读取某站点 cookie（Netscape 格式）。
+    /// 用字节读 + [`decode_cookie_file`]：`read_to_string` 遇 GBK 会整段失败，
+    /// cookie 明明在却报"没有 cookie"（下载侧表现为"需要登录"）；而直接走
+    /// `exec::decode_text` 又会把"恰好是合法 UTF-8 的 GBK 字节"静默解成乱码。
+    pub fn load_host(&self, host: &str) -> Result<Vec<CookieEntry>> {
+        self.read_key(&site_key(host))
     }
 
     /// 已保存站点列表（按文件名排序，不含扩展名）。
@@ -93,11 +111,62 @@ impl CookieStore {
 
     /// 删除某站点 cookie。
     pub fn delete_host(&self, host: &str) -> Result<()> {
-        let f = self.host_file(host);
+        let f = self.file_for_key(&site_key(host));
         if f.exists() {
             std::fs::remove_file(f)?;
         }
         Ok(())
+    }
+
+    /// 把旧版按"精确 host"存下的文件并到注册域键下（启动时调用一次）。
+    ///
+    /// 旧版会留下 `www.youtube.com.txt`、`m.youtube.com.txt`、`youtu.be.txt` 等
+    /// 同站多份文件；这里按 mtime 从旧到新合并（新值覆盖旧值），写入 `<注册域>.txt`
+    /// 后删掉旧文件。返回合并过的站点数；已是新布局时返回 0，不做任何写入。
+    pub fn migrate_legacy(&self) -> Result<usize> {
+        if !self.dir.is_dir() {
+            return Ok(0);
+        }
+        let mut groups: BTreeMap<String, Vec<(PathBuf, std::time::SystemTime)>> = BTreeMap::new();
+        for e in std::fs::read_dir(&self.dir)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".txt") else {
+                continue;
+            };
+            if stem.ends_with(".tmp") || stem.contains('.') && stem.ends_with("tmp") {
+                continue;
+            }
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            groups
+                .entry(site_key(stem))
+                .or_default()
+                .push((e.path(), mtime));
+        }
+        let mut migrated = 0usize;
+        for (key, mut files) in groups {
+            let target = self.file_for_key(&key);
+            if files.len() == 1 && files[0].0 == target {
+                continue;
+            }
+            files.sort_by_key(|(_, t)| *t);
+            let mut merged: Vec<CookieEntry> = Vec::new();
+            for (path, _) in &files {
+                let bytes = std::fs::read(path)?;
+                merged = merge_cookie_entries(merged, netscape_parse(&decode_cookie_file(&bytes)));
+            }
+            self.write_key(&key, &merged)?;
+            for (path, _) in &files {
+                if path != &target {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            migrated += 1;
+        }
+        Ok(migrated)
     }
 
     /// 合并匹配候选域的 cookie（DL-06：精确 host → 父域/常见子域 → 姊妹域名互退）。
@@ -107,14 +176,8 @@ impl CookieStore {
     pub fn merged_entries(&self, host: &str) -> Result<Vec<CookieEntry>> {
         let mut entries: Vec<CookieEntry> = Vec::new();
         for h in cookie_candidates(host) {
-            for c in self.load_host(&h)? {
-                if !entries
-                    .iter()
-                    .any(|e| e.name == c.name && e.domain == c.domain && e.path == c.path)
-                {
-                    entries.push(c);
-                }
-            }
+            // 归一后通常只用第一个候选；旧版留下的 www/子域文件仍能在迁移前读到
+            entries = merge_cookie_entries(entries, self.read_key(&h)?);
         }
         Ok(entries)
     }
@@ -312,62 +375,89 @@ pub fn sanitize_host(host: &str) -> String {
         .collect()
 }
 
-/// Cookie 匹配候选列表（DL-06）：精确 host → 站点级回退 → X↔twitter 互退。
+/// 归一键：把任意 host 收拢到"一个站点一份 Cookie"的注册域。
+///
+/// - `youtu.be` / `m.youtube.com` / `www.youtube.com` → `youtube.com`
+/// - `twitter.com` → `x.com`（姊妹站用同一份登录态）
+/// - 通用域名取 eTLD+1（`cdn.example.co.uk` → `example.co.uk`）；
+///   IP、localhost、单标签主机原样保留。
+///
+/// 存、取、删、迁移共用这一个函数，保证"一个站点只有一份文件"。
+pub fn site_key(host: &str) -> String {
+    let h = host.trim().trim_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return h;
+    }
+    let base = registrable_domain(&h);
+    match base.as_str() {
+        "youtu.be" => "youtube.com".into(),
+        "twitter.com" => "x.com".into(),
+        _ => base,
+    }
+}
+
+/// 常见两级公共后缀（不引整份 PSL：只列本站实际会碰到的 ccTLD 变体）。
+const MULTI_LABEL_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+    "com.hk", "com.tw", "com.sg", "com.au", "net.au", "co.jp", "co.kr", "co.nz", "co.za",
+    "co.in", "com.br", "com.mx", "com.ar", "com.tr", "com.ru", "co.il", "com.vn", "com.my",
+    "com.id", "co.id", "co.th", "com.ph", "com.pk", "com.sa", "com.eg", "com.ua", "com.pl",
+];
+
+/// 取可注册域（eTLD+1）。IP 字面量与单标签主机不裁剪。
+fn registrable_domain(host: &str) -> String {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        return bare.to_string();
+    }
+    let labels: Vec<&str> = bare.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() <= 2 {
+        return bare.to_string();
+    }
+    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let take = if MULTI_LABEL_SUFFIXES.contains(&last2.as_str()) { 3 } else { 2 };
+    if labels.len() < take {
+        return bare.to_string();
+    }
+    labels[labels.len() - take..].join(".")
+}
+
+/// Cookie 读取候选：注册域键优先，附带原 host 与旧的 `www.` 变体（兼容迁移前的文件）。
 pub fn cookie_candidates(host: &str) -> Vec<String> {
-    let h = host.to_lowercase();
-    let mut out = vec![h.clone()];
-    let push_unique = |out: &mut Vec<String>, s: String| {
-        if !out.contains(&s) {
+    let raw = host.trim().trim_matches('.').to_ascii_lowercase();
+    let key = site_key(&raw);
+    let mut out = vec![key.clone()];
+    let mut push = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
             out.push(s);
         }
     };
-    // 已知站点可安全回到站点主域；任意域名只处理显式 www，避免把 co.uk 等
-    // 公共后缀误当可注册父域。
-    let site_base = [
-        "youtube.com",
-        "youtu.be",
-        "bilibili.com",
-        "x.com",
-        "twitter.com",
-        "douyin.com",
-    ]
-    .into_iter()
-    .find(|base| {
-        h == *base
-            || h.strip_suffix(base)
-                .map(|prefix| prefix.ends_with('.'))
-                .unwrap_or(false)
-    });
-    if let Some(base) = site_base {
-        push_unique(&mut out, base.to_string());
-        push_unique(&mut out, format!("www.{base}"));
-    } else if let Some(parent) = h.strip_prefix("www.") {
-        push_unique(&mut out, parent.to_string());
-    } else if h.split('.').count() == 2 {
-        push_unique(&mut out, format!("www.{h}"));
-    }
-    // X ↔ twitter 姊妹域名互退（两个域名都会保存成 www.*，变体必须一并给出）
-    match h.as_str() {
-        "x.com" | "www.x.com" => {
-            push_unique(&mut out, "twitter.com".into());
-            push_unique(&mut out, "www.twitter.com".into());
-        }
-        "twitter.com" | "www.twitter.com" => {
-            push_unique(&mut out, "x.com".into());
-            push_unique(&mut out, "www.x.com".into());
-        }
-        _ => {}
-    }
-    // YouTube ↔ youtu.be 姊妹域名互退
-    match h.as_str() {
-        "youtube.com" | "www.youtube.com" => push_unique(&mut out, "youtu.be".into()),
-        "youtu.be" => {
-            push_unique(&mut out, "youtube.com".into());
-            push_unique(&mut out, "www.youtube.com".into());
-        }
-        _ => {}
+    push(raw.clone());
+    // 旧版把裸域存成 www.*（如 www.youtube.com.txt），迁移前仍要能读到
+    if !raw.starts_with("www.") {
+        push(format!("www.{raw}"));
     }
     out
+}
+
+/// 合并 cookie：同名 + 同域 + 同路径视为同一条，后者覆盖前者。
+fn merge_cookie_entries(
+    mut base: Vec<CookieEntry>,
+    incoming: Vec<CookieEntry>,
+) -> Vec<CookieEntry> {
+    for c in incoming {
+        match base
+            .iter()
+            .position(|e| e.name == c.name && e.domain == c.domain && e.path == c.path)
+        {
+            Some(i) => base[i] = c,
+            None => base.push(c),
+        }
+    }
+    base
 }
 
 #[cfg(test)]
@@ -401,11 +491,27 @@ mod tests {
     }
 
     #[test]
-    fn candidates_exact_then_parent_then_www() {
+    fn site_key_normalizes_registrable_domain() {
+        assert_eq!(site_key("www.bilibili.com"), "bilibili.com");
+        assert_eq!(site_key("space.bilibili.com"), "bilibili.com");
+        assert_eq!(site_key("m.youtube.com"), "youtube.com");
+        assert_eq!(site_key("youtu.be"), "youtube.com");
+        assert_eq!(site_key("www.twitter.com"), "x.com");
+        assert_eq!(site_key("twitter.com"), "x.com");
+        assert_eq!(site_key("cdn.example.co.uk"), "example.co.uk");
+        assert_eq!(site_key("127.0.0.1"), "127.0.0.1");
+        assert_eq!(site_key("localhost"), "localhost");
+    }
+
+    #[test]
+    fn candidates_key_first_then_legacy_variants() {
         let c = cookie_candidates("www.bilibili.com");
-        assert_eq!(c[0], "www.bilibili.com");
-        assert!(c.contains(&"bilibili.com".to_string()));
-        // 去重：不应重复出现 www.bilibili.com
+        assert_eq!(c[0], "bilibili.com");
+        assert!(c.contains(&"www.bilibili.com".to_string()));
+        // 短链与主站归一到同一份
+        assert_eq!(cookie_candidates("youtu.be")[0], "youtube.com");
+        assert_eq!(cookie_candidates("twitter.com")[0], "x.com");
+        // 去重
         assert_eq!(
             c.len(),
             c.iter().collect::<std::collections::HashSet<_>>().len()
@@ -413,39 +519,67 @@ mod tests {
     }
 
     #[test]
-    fn candidates_bare_domain_includes_www() {
-        // 登录保存时裸域名被规范化成 www.<host>，候选必须能找回它
-        for host in ["x.com", "twitter.com", "bilibili.com", "douyin.com"] {
-            let c = cookie_candidates(host);
-            assert!(
-                c.contains(&format!("www.{}", host)),
-                "{host} 候选缺少 www 变体：{c:?}"
-            );
-        }
-        // 多级子域只补父域的 www，不构造 www.<sub>.<host>
-        let c = cookie_candidates("v.douyin.com");
-        assert!(!c.contains(&"www.v.douyin.com".to_string()), "{c:?}");
-        assert!(c.contains(&"www.douyin.com".to_string()), "{c:?}");
-        // 姊妹域名互退也要覆盖 www 变体（保存统一落 www.x.com）
-        assert!(cookie_candidates("twitter.com")
-            .contains(&"www.x.com".to_string()));
-        assert!(cookie_candidates("x.com").contains(&"www.twitter.com".to_string()));
+    fn save_merges_same_site_into_one_file() {
+        let root = tempdir().unwrap();
+        let store = CookieStore::new(root.path().join("cookies"));
+        store
+            .save_host("youtube.com", vec![ck("SID", "v1", ".youtube.com")])
+            .unwrap();
+        store
+            .save_host("www.youtube.com", vec![ck("VISITOR", "v2", "youtube.com")])
+            .unwrap();
+        // 整站只有一份文件
+        assert_eq!(store.list_hosts().unwrap(), vec!["youtube.com".to_string()]);
+        // 短链域名取到同一份
+        assert_eq!(store.load_host("youtu.be").unwrap().len(), 2);
+        assert_eq!(store.load_host("m.youtube.com").unwrap().len(), 2);
+        // 任一别名删除都命中同一文件
+        store.delete_host("youtu.be").unwrap();
+        assert!(store.list_hosts().unwrap().is_empty());
     }
 
     #[test]
-    fn candidates_do_not_guess_public_suffixes() {
+    fn migrate_legacy_folds_old_host_files() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("cookies");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("youtube.com.txt"),
+            netscape_format(&[ck("SID", "old", ".youtube.com")]),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            dir.join("www.youtube.com.txt"),
+            netscape_format(&[ck("VISITOR", "v2", "youtube.com")]),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // 最新的一份里 SID 已换值：合并应按 mtime 新值覆盖旧值
+        std::fs::write(
+            dir.join("youtu.be.txt"),
+            netscape_format(&[ck("SID", "new", ".youtube.com")]),
+        )
+        .unwrap();
+        let store = CookieStore::new(&dir);
+        assert_eq!(store.migrate_legacy().unwrap(), 1);
+        assert_eq!(store.list_hosts().unwrap(), vec!["youtube.com".to_string()]);
+        let entries = store.load_host("youtube.com").unwrap();
+        assert_eq!(entries.len(), 2);
+        let sid = entries.iter().find(|c| c.name == "SID").unwrap();
+        assert_eq!(sid.value, "new");
+        // 再次迁移不做事
+        assert_eq!(store.migrate_legacy().unwrap(), 0);
+    }
+
+    #[test]
+    fn candidates_use_registrable_domain_under_cc_tld() {
         let c = cookie_candidates("cdn.example.co.uk");
-        assert_eq!(c, vec!["cdn.example.co.uk".to_string()]);
+        assert_eq!(c[0], "example.co.uk");
         assert!(!c.contains(&"co.uk".to_string()));
+        assert!(!c.contains(&"uk".to_string()));
     }
 
-    #[test]
-    fn candidates_x_twitter_cross() {
-        let c = cookie_candidates("x.com");
-        assert!(c.contains(&"twitter.com".to_string()));
-        let c2 = cookie_candidates("twitter.com");
-        assert!(c2.contains(&"x.com".to_string()));
-    }
 
     #[test]
     fn save_load_delete_roundtrip() {
@@ -484,21 +618,20 @@ mod tests {
         store
             .save_host("youtube.com", vec![ck("SID", "v1", ".youtube.com")])
             .unwrap();
-        // host-only cookie（无前导点）应输出 FALSE
+        // host-only cookie（无前导点）应输出 FALSE；同站再存是并集，不是覆盖
         store
             .save_host("www.youtube.com", vec![ck("VISITOR", "v2", "youtube.com")])
             .unwrap();
         let dest = root.path().join("temp/task/cookies.txt");
-        let out = store.export_for_task("www.youtube.com", &dest).unwrap();
+        let out = store.export_for_task("youtu.be", &dest).unwrap();
         assert!(out.is_some());
         let text = std::fs::read_to_string(out.unwrap()).unwrap();
-        // 带点 domain 保留前导点 + TRUE（跨子域）
         assert!(text.contains(".youtube.com\tTRUE\t/\tTRUE\t\tSID\tv1"));
-        // 无点 domain + FALSE（host-only）
         assert!(text.contains("youtube.com\tFALSE\t/\tTRUE\t\tVISITOR\tv2"));
-        // 纯读接口：导出不得改写站点库文件（父域 cookie 不能被并进 www 的库文件）
-        let lib = std::fs::read_to_string(root.path().join("cookies/www.youtube.com.txt")).unwrap();
-        assert!(!lib.contains("SID"), "导出不应改写库文件：{lib}");
+        // 纯读接口：导出不得改写库文件；且只存在归一后的那一份
+        let lib = std::fs::read_to_string(root.path().join("cookies/youtube.com.txt")).unwrap();
+        assert!(lib.contains("SID") && lib.contains("VISITOR"), "{lib}");
+        assert!(!root.path().join("cookies/www.youtube.com.txt").exists());
     }
 
     #[test]

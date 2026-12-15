@@ -339,16 +339,7 @@ fn build_vf(
         // 固定目标分辨率（Rust 侧已计算，无 ffmpeg 表达式，无逗号）
         parts.push(format!("scale={w}:{h}"));
     } else if max_w > 0 || max_h > 0 {
-        // 缩放系数 s = min(1, MAXH/短边, MAXW/长边)。
-        // 注意：ffmpeg 表达式求值器的 min()/max() **只接受两个参数**，三参数写法
-        // 会在滤镜初始化时报 "Cannot parse expression for width"（实测）——必须两两嵌套。
-        let mut s = "1".to_string();
-        if max_h > 0 {
-            s = format!("min({},{}/min(iw,ih))", s, max_h);
-        }
-        if max_w > 0 {
-            s = format!("min({},{}/max(iw,ih))", s, max_w);
-        }
+        let s = scale_factor(max_w, max_h);
         parts.push(format!("scale='trunc(iw*{s}/2)*2':'trunc(ih*{s}/2)*2'"));
     }
     if parts.is_empty() {
@@ -356,6 +347,23 @@ fn build_vf(
     } else {
         Some(parts.join(","))
     }
+}
+
+/// 缩放系数表达式：s = min(1, MAXH/短边, MAXW/长边)，CPU 链与 QSV 链共用。
+///
+/// 短边/长边用旋转不变量 min(iw,ih)/max(iw,ih)（transpose 后 iw/ih 互换，写死
+/// 一个维度会把竖屏源砍错）。注意 ffmpeg 表达式求值器的 min()/max() **只接受两个
+/// 参数**，三参数写法会在滤镜初始化时报 "Cannot parse expression for width"
+/// （实测）——必须两两嵌套。
+pub(crate) fn scale_factor(max_w: u32, max_h: u32) -> String {
+    let mut s = "1".to_string();
+    if max_h > 0 {
+        s = format!("min({s},{max_h}/min(iw,ih))");
+    }
+    if max_w > 0 {
+        s = format!("min({s},{max_w}/max(iw,ih))");
+    }
+    s
 }
 
 /// 转码执行层级（参考 BatchConverter convert_h265.bat MODE 1/2/3）。
@@ -470,13 +478,7 @@ pub fn build_args_for_tier(
                 _ => format!("scale_qsv=w={w}:h={h}"),
             };
         }
-        let mut sc = "1".to_string();
-        if params.max_h > 0 {
-            sc = format!("min({},{}/min(iw,ih))", sc, params.max_h);
-        }
-        if params.max_w > 0 {
-            sc = format!("min({},{}/max(iw,ih))", sc, params.max_w);
-        }
+        let sc = scale_factor(params.max_w, params.max_h);
         let wsc = format!("floor(iw*{sc}/2)*2");
         let hsc = format!("floor(ih*{sc}/2)*2");
         match params.rot_angle.degrees() {
@@ -965,39 +967,25 @@ fn run_transcode_once(
     // ffmpeg 转码中往 stderr 输出 warning/info 时若不排空会写满 64KB 缓冲区，
     // 子进程阻塞在写 stderr 上、stdout 的进度行也不再产出。
     let outcome = crate::exec::stream_lines(&mut guard, cancel, None, |line| {
-        if line.trim() == "progress=end" {
-            on_progress(100.0);
-            return;
-        }
         if let Some(pct) = progress_percent(line, duration, 100.0) {
             on_progress(pct);
         }
     })?;
 
-    // 进度 100% 只在真正成功时上报：失败/取消的层级尝试若先报 100%，UI 会
-    // 出现"100% → 失败"或层级回落时"100% → 下一层级从低百分比往上爬"的回跳
+    // 进度 100% 只在真正成功时上报（见函数末尾）：`progress=end` 在 ffmpeg 收尾
+    // 之前就发出，失败/取消的层级尝试若先报 100%，UI 会出现"100% → 失败"，或
+    // 层级回落时"100% → 下一层级从低百分比往上爬"的回跳。
     if outcome.killed || cancel.load(Ordering::Relaxed) {
         // 取消路径的半成品与占位由守卫清理
         return Err(CoreError::Cancelled);
     }
     if !outcome.status.success() {
-        let err = outcome.stderr;
-        // 多行 stderr 拆成逐条日志：单条塞进一个 entry 时 UI 侧易被截断观感，
-        // 逐行落日志才能完整回看 ffmpeg 的报错原因
-        let mut lines = err.lines();
-        if let Some(first) = lines.next() {
-            on_log(format!("转码失败（已删除半成品，保留原文件）：{first}"));
-        }
-        for l in lines {
-            if !l.trim().is_empty() {
-                on_log(l.to_string());
-            }
-        }
-        // 半成品与占位由守卫清理
+        // 错误原文随 Err 返回，由收尾统一落日志（逐行）；这里再写一遍只会让
+        // 条目日志里同一条 ffmpeg 报错出现两次。半成品与占位由守卫清理。
         return Err(CoreError::ProcessFailed {
             program: "ffmpeg".into(),
             code: outcome.status.code(),
-            stderr: err,
+            stderr: outcome.stderr,
         });
     }
     // 产物校验：文件必须存在且 ≥1024 字节（convert_h265.bat 同款：ffmpeg 可能
@@ -1006,11 +994,9 @@ fn run_transcode_once(
         .map(|m| m.len() >= 1024)
         .unwrap_or(false);
     if !out_ok {
-        return Err(CoreError::ProcessFailed {
-            program: "ffmpeg".into(),
-            code: None,
-            stderr: "转码结束但输出文件缺失或过小（<1024 字节，已删除半成品保留原文件）".into(),
-        });
+        return Err(CoreError::Message(
+            "转码结束但输出文件缺失或过小（<1024 字节，已删除半成品保留原文件）".into(),
+        ));
     }
     on_log(format!("转码完成：{}", out.display()));
     // 校验通过的真实产出：解除占位清理

@@ -344,29 +344,25 @@ fn fetch_thumb_ytdlp(
     };
     let out_tmpl = tmp_dir.join("%(id)s.%(ext)s");
     let out_tmpl_str = out_tmpl.to_string_lossy().into_owned();
-    let mut args: Vec<String> = vec![
-        // 忽略用户级/便携级配置，避免 -o/--paths 被覆盖（与主下载链路同口径）
-        "--ignore-config".into(),
+    // 公共参数（--ignore-config / --cache-dir / --js-runtimes / --cookies / 浏览器头）
+    // 与解析/下载共用一份，避免三处手抄后 UA 或 Cookie 口径漂移
+    let js_runtime = resolver
+        .resolve(ytdlp_core::exec::Tool::Deno)
+        .ok()
+        .map(|d| format!("deno:{}", d.to_string_lossy()));
+    let mut args = ytdlp_core::exec::ytdlp_common_args(
+        cache_dir,
+        js_runtime.as_deref(),
+        cookies_file.as_deref(),
+    );
+    args.extend([
         "--write-thumbnail".into(),
         "--skip-download".into(),
         "--no-warnings".into(),
         "--no-playlist".into(),
         "--socket-timeout".into(),
         "30".into(),
-    ];
-    // 提取器缓存收口到 EXE 同级（与解析/下载同口径），避免写系统缓存目录
-    if let Some(cd) = cache_dir {
-        args.push("--cache-dir".into());
-        args.push(cd.to_string_lossy().into_owned());
-    }
-    if let Some(cf) = &cookies_file {
-        args.push("--cookies".into());
-        args.push(cf.to_string_lossy().into_owned());
-    }
-    if let Ok(deno) = resolver.resolve(ytdlp_core::exec::Tool::Deno) {
-        args.push("--js-runtimes".into());
-        args.push(format!("deno:{}", deno.to_string_lossy()));
-    }
+    ]);
     if let Ok(ffmpeg) = resolver.resolve(ytdlp_core::exec::Tool::Ffmpeg) {
         args.push("--ffmpeg-location".into());
         args.push(ffmpeg.to_string_lossy().into_owned());
@@ -374,7 +370,6 @@ fn fetch_thumb_ytdlp(
         args.push("--convert-thumbnails".into());
         args.push("jpg".into());
     }
-    args.extend(ytdlp_core::exec::browser_headers());
     args.push("-o".into());
     args.push(out_tmpl_str);
     args.push(video_url.to_string());
@@ -1221,7 +1216,7 @@ fn default_output_dir(state: &AppState) -> PathBuf {
 }
 
 /// Cookie 文件准备：CLI `--cookies` 优先；否则把 Cookie 库里匹配站点的条目
-/// **合并导出到任务私有文件**（`<task_temp>/cookies-<host>.txt`）。
+/// **合并导出到任务私有文件**（`<task_temp>/cookies-<注册域>.txt`）。
 ///
 /// 导出而不是直接给库文件：库文件在任务期间可能被"重新登录/删除"改写，而
 /// yt-dlp 正在读它（旧实现还会把合并结果写回库文件本身，见
@@ -1249,7 +1244,7 @@ fn resolve_cookies(
     let store = CookieStore::new(state.paths.cookies_dir());
     let dest = task_tmp.join(format!(
         "cookies-{}.txt",
-        ytdlp_core::cookies::sanitize_host(&host)
+        ytdlp_core::cookies::sanitize_host(&ytdlp_core::cookies::site_key(&host))
     ));
     match store.export_for_task(&host, &dest) {
         Ok(p) => (p, None),

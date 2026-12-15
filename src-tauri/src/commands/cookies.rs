@@ -32,36 +32,21 @@ pub(crate) fn save_cookies_inner(
     cookies: Vec<ytdlp_core::cookies::CookieEntry>,
 ) -> CmdResult<()> {
     let state = app.state::<AppState>();
-    let normalized = normalize_cookie_host(host);
     let store = CookieStore::new(state.paths.cookies_dir());
-    store.save_host(&normalized, cookies).map_err(err_string)?;
-    let _ = app.emit("cookies:changed", normalized);
+    // 存到注册域键（youtube.com / x.com）；站内各子域共用一份
+    store.save_host(host, cookies).map_err(err_string)?;
+    let _ = app.emit("cookies:changed", ytdlp_core::cookies::site_key(host));
     Ok(())
-}
-
-/// 规范化 cookie 存储 host：YouTube 相关域名统一存 www.youtube.com.txt
-fn normalize_cookie_host(host: &str) -> String {
-    match host.to_lowercase().as_str() {
-        "youtube.com" | "youtu.be" | "m.youtube.com" | "www.youtube.com" => {
-            "www.youtube.com".into()
-        }
-        "bilibili.com" | "www.bilibili.com" | "m.bilibili.com" => "www.bilibili.com".into(),
-        "x.com" | "www.x.com" | "twitter.com" | "www.twitter.com" => "www.x.com".into(),
-        "douyin.com" | "www.douyin.com" | "m.douyin.com" => "www.douyin.com".into(),
-        h => h.to_string(),
-    }
 }
 
 #[tauri::command(async)]
 pub fn delete_cookie(app: AppHandle, win: tauri::WebviewWindow, host: String) -> CmdResult<()> {
     ensure_main_window(&win)?;
     let state = app.state::<AppState>();
-    // 与 save_cookies_inner 同口径：库文件存的是规范化后的 host（www.youtube.com.txt），
-    // 传站点级域名（youtube.com）来删也必须命中 —— 否则 delete_host 见文件不存在
-    // 直接返回 Ok，用户以为删掉了、实际还在，下次下载仍带着旧 Cookie。
-    let normalized = normalize_cookie_host(&host);
+    // 与 save_cookies_inner 同口径：按注册域归一后删除，传子域/短链也能命中
+    // （否则 delete_host 见文件不存在直接返回 Ok，用户以为删掉了、实际还在）。
     let store = CookieStore::new(state.paths.cookies_dir());
-    store.delete_host(&normalized).map_err(err_string)?;
-    let _ = app.emit("cookies:changed", normalized);
+    store.delete_host(&host).map_err(err_string)?;
+    let _ = app.emit("cookies:changed", ytdlp_core::cookies::site_key(&host));
     Ok(())
 }

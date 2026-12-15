@@ -124,10 +124,6 @@ pub fn output_path(params: &MergeParams) -> Result<PathBuf> {
     )
 }
 
-/// 编码器参数：委托转码侧共享参数表（P2-7；合并的 auto 语义 = libx265）。
-fn encoder_args(mode: &str) -> (String, Vec<String>) {
-    crate::transcode::explicit_encoder_args(if mode == "auto" { "libx265" } else { mode })
-}
 /// 模式 A：concat demuxer 零重编码直拼。
 #[allow(clippy::too_many_arguments)]
 fn concat_copy(
@@ -166,15 +162,7 @@ fn concat_copy(
     args.push(out.to_string_lossy().into_owned());
 
     on_log("参数一致，直拼（零重编码）…".into());
-    run_piped_progress(resolver, args, cancel, duration, on_progress, on_log)?;
-    if !out.exists() {
-        return Err(CoreError::ProcessFailed {
-            program: "ffmpeg".into(),
-            code: None,
-            stderr: "直拼结束但未找到输出文件".into(),
-        });
-    }
-    Ok(())
+    run_piped_progress(resolver, args, out, cancel, duration, on_progress, on_log)
 }
 
 /// 模式 B 单段统一转码（H.265 跟随编码器、分辨率统一、音频 aac 48k 立体声）。
@@ -198,7 +186,8 @@ fn transcode_segment(
     on_progress: &mut dyn FnMut(f32),
     on_log: &mut dyn FnMut(String),
 ) -> Result<()> {
-    let (enc, mut enc_args) = encoder_args(encoder_mode);
+    // 编码器参数走转码侧共享参数表（P2-7）；auto 落到默认分支即 libx265
+    let (enc, mut enc_args) = crate::transcode::explicit_encoder_args(encoder_mode);
     // 段中间产物恒为 mp4，编码器恒为 H.265（libx265 / hevc_nvenc / hevc_amf），
     // 一律打 hvc1 标签（Apple 兼容）。此前只判 libx265，显式 nvenc/amf 时漏标被写成 hev1。
     enc_args.push("-tag:v:0".into());
@@ -275,20 +264,14 @@ fn transcode_segment(
     args.push(out.to_string_lossy().into_owned());
 
     on_log(format!("统一参数转码：{}", input.display()));
-    run_piped_progress(resolver, args, cancel, duration, on_progress, on_log)?;
-    if !out.exists() {
-        return Err(CoreError::ProcessFailed {
-            program: "ffmpeg".into(),
-            code: None,
-            stderr: "统一转码结束但未找到输出".into(),
-        });
-    }
-    Ok(())
+    run_piped_progress(resolver, args, out, cancel, duration, on_progress, on_log)
 }
 
+/// 跑一次 ffmpeg 并换算进度；成功后校验 `out` 确实生成（三处调用共用的收尾）。
 fn run_piped_progress(
     resolver: &ToolResolver,
     args: Vec<String>,
+    out: &Path,
     cancel: &Arc<AtomicBool>,
     duration: f64,
     on_progress: &mut dyn FnMut(f32),
@@ -313,17 +296,20 @@ fn run_piped_progress(
         return Err(CoreError::Cancelled);
     }
     if !outcome.status.success() {
+        // 错误原文随 Err 返回，由收尾统一落日志；这里再写一遍会让条目日志重复
         let err = if outcome.stderr.trim().is_empty() {
             "（无错误输出）".to_string()
         } else {
             outcome.stderr.trim().to_string()
         };
-        on_log(format!("ffmpeg 失败：{}", err));
         return Err(CoreError::ProcessFailed {
             program: "ffmpeg".into(),
             code: outcome.status.code(),
             stderr: err,
         });
+    }
+    if !out.exists() {
+        return Err(CoreError::Message("ffmpeg 结束但未生成输出文件".into()));
     }
     Ok(())
 }
@@ -377,6 +363,7 @@ fn run_merge_inner(
         metas,
         tmp,
         out,
+        total,
         cancel,
         on_progress,
         on_log,
@@ -391,11 +378,11 @@ fn merge_unified(
     metas: &[MediaMeta],
     tmp: &Path,
     out: &Path,
+    seg_total: f64,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut dyn FnMut(f32),
     on_log: &mut dyn FnMut(String),
 ) -> Result<()> {
-    let seg_total = total_duration(metas);
     // 统一画布 + 统一帧率：concat -c copy 要求各段的分辨率/SAR/像素格式/SPS 一致。
     let (target_w, target_h) = merge_canvas(metas);
     let target_fps = metas.iter().filter_map(|m| m.fps).reduce(f64::max);
@@ -420,23 +407,14 @@ fn merge_unified(
     let segs: Vec<PathBuf> = (0..params.inputs.len())
         .map(|i| tmp.join(format!("seg_{:02}.mp4", i)))
         .collect();
-    let mut acc = 0.0f64;
+    // 段进度映射到 0~85%：有总时长按各段时长加权，否则按段数均分
+    let n = params.inputs.len() as f64;
+    let mut base = 0.0f32;
     for (i, (p, seg)) in params.inputs.iter().zip(&segs).enumerate() {
         let d = metas[i].duration_secs.unwrap_or(0.0);
-        let seg_dur = if seg_total > 0.0 { d } else { 1.0 };
-        let base = if seg_total > 0.0 {
-            (acc / seg_total * 85.0) as f32
-        } else {
-            (i as f32 / params.inputs.len() as f32) * 85.0
-        };
-        let span = if seg_total > 0.0 {
-            (seg_dur / seg_total * 85.0) as f32
-        } else {
-            85.0 / params.inputs.len() as f32
-        };
-        let seg_base = base;
-        let seg_span = span.max(0.5);
-        let mut prog = |pct: f32| on_progress(seg_base + pct * 0.01 * seg_span);
+        let weight = if seg_total > 0.0 { d / seg_total } else { 1.0 / n };
+        let span = ((weight * 85.0) as f32).max(0.5);
+        let mut prog = |pct: f32| on_progress(base + pct * 0.01 * span);
         transcode_segment(
             resolver,
             p,
@@ -452,7 +430,7 @@ fn merge_unified(
             &mut prog,
             on_log,
         )?;
-        acc += d;
+        base += (weight * 85.0) as f32;
     }
     let list = tmp.join("list.txt");
     write_concat_list(&list, &segs)?;
@@ -534,7 +512,7 @@ pub fn run_merge(
     let out = output_path(params)?;
     guard.out = Some(out.clone());
     if params.normalize_audio {
-        on_log("合并完成前做音量归一化…".into());
+        on_log("合并完成后做音量归一化…".into());
     }
     let result = run_merge_inner(
         resolver,
@@ -583,7 +561,8 @@ pub fn run_merge(
             Err(CoreError::Cancelled)
         }
         Err(e) => {
-            on_log(format!("合并失败，已清理临时目录与半成品：{}", e));
+            // 错误原文由调用方收尾统一落日志，这里只交代清理结果
+            on_log("合并失败，已清理临时目录与半成品".into());
             Err(e)
         }
     }
@@ -630,14 +609,7 @@ fn post_normalize(
     args.push("-y".into());
     args.push(tmp.to_string_lossy().into_owned());
     on_log(format!("音量归一化：+{:.1}dB", gain));
-    run_piped_progress(resolver, args, cancel, 0.0, &mut |_| {}, on_log)?;
-    if !tmp.exists() {
-        return Err(CoreError::ProcessFailed {
-            program: "ffmpeg".into(),
-            code: None,
-            stderr: "音量归一化未生成输出".into(),
-        });
-    }
+    run_piped_progress(resolver, args, &tmp, cancel, 0.0, &mut |_| {}, on_log)?;
     // 原子替换：rename 直接覆盖（Windows MOVEFILE_REPLACE_EXISTING），
     // 不再"先删后改名"（中途失败会连合并产物一起丢）
     if let Err(e) = std::fs::rename(&tmp, input) {

@@ -1,7 +1,7 @@
 //! 下载能力（§3.3 DL-01~DL-11 + DL-04 后处理 + §3.2 MD-06 产物解析）。
 //!
 //! - 参数构造（纯函数可测）：格式回落 / 排序串 / 画质上限 / MP4 统一 / 不覆盖 / 模板
-//! - 进度解析（纯函数可测）：`[download] xx% of xx at xx/s ETA xx`
+//! - 进度解析（纯函数可测）：`--progress-template` 约定的 `@P|状态|百分比|速度|ETA`
 //! - 执行：yt-dlp 子进程（--newline 逐行回调），取消杀进程树 + 清理输出残留
 //! - 后处理（M1 基础版）：超画质上限降分辨率（libx265，QSV 协商留 M2）+ 音量归一化
 
@@ -185,9 +185,11 @@ pub fn build_args(url: &str, p: &DownloadParams, cfg: &DownloadConfig) -> Vec<St
         args.push("--download-sections".into());
         args.push(format!("*{}-{}", start, end));
     }
-    // 进度输出（逐行，供解析）——注意不能加 --no-progress，否则
-    // yt-dlp 不输出 [download] 进度行，percent 永远解析不到
+    // 进度输出：逐行 + 固定分隔符模板（见 PROGRESS_TEMPLATE）。
+    // 注意不能加 --no-progress，否则 yt-dlp 不输出进度行，percent 永远解析不到
     args.push("--newline".into());
+    args.push("--progress-template".into());
+    args.push(PROGRESS_TEMPLATE.into());
     // 连接假死保护：yt-dlp 默认无 socket 超时，断流/被墙时读操作可以无限等，
     // 任务表现为"进度不动、取消也杀不掉"。与解析链路（probe_url）保持同一口径。
     args.push("--socket-timeout".into());
@@ -214,121 +216,56 @@ pub fn build_args(url: &str, p: &DownloadParams, cfg: &DownloadConfig) -> Vec<St
     args
 }
 
-/// 解析 yt-dlp 进度行（纯函数）。返回 None 表示非进度行。
+/// 进度行模板（`--progress-template`）。
+///
+/// yt-dlp 的 README 明确写着"程序不应解析普通 stdout（格式可能变）"，应改用
+/// `--print` / `--progress-template` 这类可稳定复现的输出。这里约定固定分隔符
+/// `@P|状态|百分比|速度|ETA`：字段直接取 yt-dlp 格式化好的字符串，解析侧不做
+/// 单位换算；`--newline` 下每次进度更新恰好一行。
+const PROGRESS_TEMPLATE: &str =
+    "download:@P|%(progress.status)s|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s";
+const PROGRESS_PREFIX: &str = "@P|";
+
+/// 解析 yt-dlp 输出（纯函数）。进度行 `file = None`；`Destination` 行只带目标文件。
 pub fn parse_progress_line(line: &str) -> Option<Progress> {
     let t = line.trim();
-    if let Some(rest) = t.strip_prefix("[download]") {
-        let rest = rest.trim();
-        // Destination: <path>
-        if let Some(path) = rest.strip_prefix("Destination:") {
-            return Some(Progress {
-                percent: 0.0,
-                speed: None,
-                eta: None,
-                file: Some(path.trim().to_string()),
-            });
-        }
-        // 45.2% of 123.4MiB at 5.2MiB/s ETA 00:15
-        if let Some(caps) = FULL_RE.get_or_init(full_re).captures(rest) {
-            let percent: f32 = caps[1].parse().ok()?;
-            let speed = format!("{}{}/s", &caps[4], &caps[5]);
-            let eta = caps[6].to_string();
-            return Some(Progress {
-                percent,
-                speed: Some(speed),
-                eta: Some(eta),
-                file: None,
-            });
-        }
-        // 100% 完成行等无 ETA 情况
-        if let Some(caps) = PLAIN_RE.get_or_init(plain_re).captures(rest) {
-            let percent: f32 = caps[1].parse().ok()?;
-            return Some(Progress {
-                percent,
-                speed: None,
-                eta: None,
-                file: None,
-            });
-        }
-        // Merger / has already been downloaded 等忽略
+    // [download] Destination: <path>（切到下一条流时发出；percent 恒 0，调用方只取 file）
+    if let Some(path) = t.strip_prefix("[download] Destination:") {
+        return Some(Progress {
+            percent: 0.0,
+            speed: None,
+            eta: None,
+            file: Some(path.trim().to_string()),
+        });
     }
-    None
-}
-
-/// 完整的进度行正则。
-///
-/// yt-dlp 的进度行是**列对齐**的，数字字段带前导空格，实测输出形如：
-/// `[download]  45.2% of    2.72MiB at   1.02MiB/s ETA 00:00`
-/// —— `of` 后有 4 个空格、`at` 后有 2 个空格。早期实现写成 `of `（单个空格），
-/// 导致**每一行都失配、进度恒为 0%**。这里一律用 `\s+`/`\s*` 容忍对齐空格。
-///
-/// 百分号也做成可选小数：完成行是 `100% of ... in 00:00:03 at ...`（无小数点）。
-fn full_re() -> regex::Regex {
-    regex::Regex::new(
-        // ETA 允许 HH:MM:SS（`{1,2}` 个冒号段）：早期 `\d+:\d+` 对 `ETA 1:23:45`
-        // 只贪婪匹配到 `1:23`，超过 1 小时的下载 ETA 显示错误。
-        r"^(\d+(?:\.\d+)?)%\s+of\s+~?([\d.]+)\s*([KMG]i?B|B)\s+at\s+([\d.]+)\s*([KMG]i?B|B)/s\s+ETA\s+(\d+(?::\d+){1,2})",
-    )
-    .expect("无效正则 full")
-}
-
-/// 无 ETA 的进度行（首行 `ETA Unknown`、完成后的汇总行等）。
-fn plain_re() -> regex::Regex {
-    regex::Regex::new(r"^(\d+(?:\.\d+)?)%\s+of\s+~?([\d.]+)\s*([KMG]i?B|B)")
-        .expect("无效正则 plain")
-}
-
-static FULL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-static PLAIN_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-
-/// 解析 yt-dlp 合并完成行：`[Merger] Merging formats into "<path>"`。
-///
-/// 音视频分流（DASH）下载时 `[download] Destination:` 指向随后被 yt-dlp 删除的
-/// 中间文件（`xxx.f137.mp4` / `xxx.f140.m4a`），真正的最终产物只出现在这一行 ——
-/// 不解析它就会拿到一堆已删除的路径，进而触发错误的兜底定位（MD-06）。
-pub fn parse_merger_path(line: &str) -> Option<PathBuf> {
-    let t = line.trim();
-    let payload = t.split_once("Merging formats into ")?.1.trim();
-    let path = match (payload.find('"'), payload.rfind('"')) {
-        (Some(a), Some(b)) if b > a => &payload[a + 1..b],
-        _ => payload,
-    };
-    if path.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path))
+    let mut it = t.strip_prefix(PROGRESS_PREFIX)?.split('|');
+    // 只认 downloading：finished 行在 yt-dlp 后处理（合并/嵌封面）之前就发出，
+    // 采信它的 100% 会让"后处理失败"显示成"100% → 失败"。
+    if it.next()? != "downloading" {
+        return None;
     }
-}
-
-/// 解析 yt-dlp「已下载过」行：`[download] <path> has already been downloaded`。
-///
-/// `--no-overwrites` 下重复下载同一 URL 时 yt-dlp 不会产生 Destination 行，
-/// 只打印这一行；不解析它会把"文件其实已存在"误判为下载失败。
-pub fn parse_already_downloaded_path(line: &str) -> Option<PathBuf> {
-    let t = line.trim();
-    let rest = t.strip_prefix("[download]")?.trim();
-    let path = rest.strip_suffix("has already been downloaded")?.trim();
-    if path.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path))
-    }
-}
-
-/// 解析仅音频提取完成行：`[ExtractAudio] Destination: <path>`。
-///
-/// `-x --audio-format mp3`（DL-08）的**最终产物**只出现在这一行；此时
-/// `[download] Destination:` 指向的是随后被删除/转码消费掉的中间文件
-/// （`.webm`/`.m4a`），不解析 ExtractAudio 行就会拿错路径 → 音频下载
-/// 成功却被误判为"未找到产物"。
-pub fn parse_extract_audio_path(line: &str) -> Option<PathBuf> {
-    let t = line.trim();
-    let payload = t.strip_prefix("[ExtractAudio] Destination: ")?.trim();
-    if payload.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(payload))
-    }
+    // ` 45.2%` / `  N/A%`（总量未知时 yt-dlp 给 N/A，解析失败即不更新进度）
+    let percent = it
+        .next()?
+        .trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse::<f32>()
+        .ok()?;
+    let speed = it
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.starts_with("Unknown"));
+    let eta = it
+        .next()
+        .map(str::trim)
+        .filter(|s| !matches!(*s, "Unknown" | "NA"));
+    Some(Progress {
+        percent: percent.clamp(0.0, 100.0),
+        speed: speed.map(str::to_string),
+        eta: eta.map(str::to_string),
+        file: None,
+    })
 }
 
 fn push_unique(v: &mut Vec<PathBuf>, p: PathBuf) {
@@ -337,15 +274,11 @@ fn push_unique(v: &mut Vec<PathBuf>, p: PathBuf) {
     }
 }
 
-/// 目录内"本次任务期间新增/更新"的**最新一个**视频文件（兜底产物定位）。
-///
-/// 与旧实现的关键差别：只接受 `since` 之后出现的文件，且只返回一个 ——
-/// 绝不返回目录里用户原有的视频（旧实现返回目录内全部视频并取最旧的那个，
-/// 后处理会把它重编码后原地覆盖）。宁可误报"未找到产物"，也不误伤既有文件。
 /// 文件"新近度"时间：优先**创建时间**，非 Windows / 拿不到时回退 mtime。
 ///
-/// yt-dlp 会把输出文件的 mtime 设成服务器 Last-modified 头，回退找"最新产物"时
-/// 按 mtime 可能拿错文件（download_video.bat 的 `dir /o-d /t:c` 同款原因）。
+/// 清理残留时只认"本次任务启动之后"的文件。yt-dlp 会把输出文件的 mtime 设成
+/// 服务器 Last-modified 头，按 mtime 判断会拿错文件（download_video.bat 的
+/// `dir /o-d /t:c` 同款原因）。
 fn file_newness(path: &Path) -> Option<std::time::SystemTime> {
     #[cfg(windows)]
     {
@@ -379,14 +312,12 @@ fn file_newness(path: &Path) -> Option<std::time::SystemTime> {
 /// 宁可留下一个半成品，也不误删用户文件。`.part`/`.ytdl` 同样受时间窗约束：
 /// 输出目录里可能有浏览器或其它工具留下的同名 `.part`（并非本任务产物）。
 fn cleanup_task_outputs(
-    extracted: &[PathBuf],
-    dests: &[PathBuf],
-    merged: &[PathBuf],
+    paths: &[PathBuf],
     started: std::time::SystemTime,
     delete_completed: bool,
 ) {
     let is_new = |p: &Path| -> bool { file_newness(p).map(|t| t >= started).unwrap_or(false) };
-    for p in extracted.iter().chain(merged.iter()).chain(dests.iter()) {
+    for p in paths {
         if delete_completed && p.is_file() && is_new(p) {
             let _ = std::fs::remove_file(p);
         }
@@ -436,9 +367,9 @@ pub fn run_download(
 ) -> Result<DownloadOutcome> {
     let started = std::time::SystemTime::now();
     let mut args = build_args(url, p, cfg);
-    // --print-to-file after_move：yt-dlp 把最终产物路径写入此文件（UTF-8 无 BOM）。
-    // 与解析输出行互为兜底：某些站点（如仅音频提取）不产生 Destination/Merger 行时，
-    // 此文件是最可靠的产物定位来源。参考 download_video.bat 的 LASTFILE 机制。
+    // --print-to-file：yt-dlp 把「最终产物路径 | 本次是否真的下载/合并过」写入此文件
+    // （UTF-8 无 BOM）。产物定位与"是否既有文件"都以它为准，参考 download_video.bat
+    // 的 LASTFILE 机制。
     // 临时文件必须落在 exe 同级 temp 目录（需求：所有产生的文件都存 exe 同级），
     // 禁止用 std::env::temp_dir()（会写到 AppData\Local\Temp）。
     //
@@ -459,7 +390,7 @@ pub fn run_download(
     // 把 --print-to-file 插到它**之前**，而不是追加在其后。
     if let Some(url_arg) = args.pop() {
         args.push("--print-to-file".into());
-        args.push("after_move:%(filepath)s".into());
+        args.push(PRINT_TEMPLATE.into());
         args.push(print_file.to_string_lossy().into_owned());
         args.push(url_arg);
     }
@@ -470,14 +401,11 @@ pub fn run_download(
 
     let mut guard = ChildGuard::spawn(&mut cmd)?;
 
-    // [download] Destination: <中间/最终文件>
+    // [download] Destination: <中间/最终文件>（清理与兜底定位用）
     let mut dest_paths: Vec<PathBuf> = Vec::new();
-    // [Merger] Merging formats into "<最终文件>"
-    let mut merged_paths: Vec<PathBuf> = Vec::new();
-    // [download] <文件> has already been downloaded
-    let mut already_paths: Vec<PathBuf> = Vec::new();
-    // [ExtractAudio] Destination: <最终音频文件>（DL-08 仅音频）
-    let mut extracted_paths: Vec<PathBuf> = Vec::new();
+    // 最近若干行 stdout：yt-dlp 偶尔把失败原因只打在标准输出（或 stderr 为空），
+    // 只报退码等于叫用户猜；失败时把这段末尾一并带进错误信息。
+    let mut stdout_tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
 
     // 逐行读取交给 exec::stream_lines：它同时排空 stderr（不排空 → 管道写满后
     // yt-dlp 阻塞在写错误行上、父进程阻塞在读 stdout 上，双向死锁），并且用
@@ -485,14 +413,9 @@ pub fn run_download(
     // 取消由它内部的看门狗线程落实：yt-dlp 卡住不再输出时，本线程正阻塞在读管道，
     // 只有旁路线程才能把"取消"变成真正的进程树终止。
     let outcome = crate::exec::stream_lines(&mut guard, cancel, None, |line| {
-        if let Some(mp) = parse_merger_path(line) {
-            push_unique(&mut merged_paths, mp);
-        }
-        if let Some(xp) = parse_extract_audio_path(line) {
-            push_unique(&mut extracted_paths, xp);
-        }
-        if let Some(ap) = parse_already_downloaded_path(line) {
-            push_unique(&mut already_paths, ap);
+        stdout_tail.push_back(line.to_string());
+        if stdout_tail.len() > 40 {
+            stdout_tail.pop_front();
         }
         if let Some(prog) = parse_progress_line(line) {
             if let Some(f) = &prog.file {
@@ -505,79 +428,81 @@ pub fn run_download(
     if outcome.killed || cancel.load(Ordering::Relaxed) {
         // 取消：清掉本次已经落盘的产物与分片残留。否则"取消"之后输出目录里
         // 仍会多出一个视频，与用户对"取消"的预期不符。
-        cleanup_task_outputs(&extracted_paths, &dest_paths, &merged_paths, started, true);
+        let mut paths = dest_paths.clone();
+        paths.extend(read_print_file(&print_file).into_iter().map(|(p, _)| p));
+        cleanup_task_outputs(&paths, started, true);
         return Err(CoreError::Cancelled);
     }
     if !outcome.status.success() {
         // 失败（非取消）：只清 `.part`/`.ytdl` 半成品残留，**不动**已完成的产物 ——
         // 播放列表可能部分成功，删掉成功项的文件会误伤（与取消语义不同）。
-        cleanup_task_outputs(&extracted_paths, &dest_paths, &merged_paths, started, false);
+        cleanup_task_outputs(&dest_paths, started, false);
         return Err(CoreError::ProcessFailed {
             program: "yt-dlp".into(),
             code: outcome.status.code(),
-            stderr: outcome.stderr,
+            stderr: failure_detail(&outcome.stderr, &stdout_tail),
         });
     }
 
-    // 产物收敛：
-    // 1) ExtractAudio（仅音频最终产物）→ 合并产物行（DASH 下载的最终文件只出现在
-    //    这里）→ Destination（未合并的单流/中间流）→ "已下载过"行；
-    // 2) 这些路径都来自 yt-dlp 自己的输出，`--no-overwrites` 保证它不会去动既有文件，
-    //    因此"存在即本次产物"（不叠加 mtime 判断：FAT/exFAT 时间戳粒度 2s 会误杀）；
-    // 3) 都没有时直接判失败。曾有一层"扫输出目录、取最新媒体文件"的兜底，
-    //    但那是弱证据（并发下载共用输出目录时可能是别人的产物），还会把
-    //    "失败"伪装成"疑似成功"。宁可明确报错，也不猜。
-    let mut output_paths: Vec<PathBuf> = Vec::new();
-    for path in extracted_paths
-        .iter()
-        .chain(merged_paths.iter())
-        .chain(dest_paths.iter())
-        .chain(already_paths.iter())
-    {
-        push_unique(&mut output_paths, path.clone());
-    }
-    output_paths.retain(|path| path.is_file());
-    // --print-to-file 兜底：某些站点不产生 Destination/Merger 行时，
-    // yt-dlp 仍会把最终路径写入此文件，比解析输出行更权威。
+    // 产物定位（MD-06）：`--print-to-file` 权威 —— yt-dlp 在 after_move 阶段写入
+    // 最终路径，"已下载过"的既有文件同样会写；它写不出来时再退回 Destination 行。
+    // 两者都只认 yt-dlp 自己给出的路径，不扫输出目录：并发下载共用目录时可能拿到
+    // 别人的产物，还会把"失败"伪装成"疑似成功"。
+    let printed = read_print_file(&print_file);
+    let mut output_paths: Vec<PathBuf> = printed.iter().map(|(p, _)| p.clone()).collect();
     if output_paths.is_empty() {
-        if let Ok(bytes) = std::fs::read(&print_file) {
-            for line in crate::exec::decode_text(&bytes).lines() {
-                let line = line.trim();
-                if !line.is_empty() {
-                    let pb = PathBuf::from(line);
-                    if pb.is_file() {
-                        push_unique(&mut output_paths, pb);
-                    }
-                }
-            }
-        }
+        output_paths.extend(dest_paths.iter().filter(|p| p.is_file()).cloned());
     }
     if output_paths.is_empty() {
-        let err = outcome.stderr.trim();
-        let hint = if err.is_empty() {
-            "下载结束但未找到本次任务的产物文件（输出目录内既有文件未被改动）".to_string()
-        } else {
-            format!("下载结束但未找到产物文件。yt-dlp 输出：{}", err)
-        };
-        return Err(CoreError::ProcessFailed {
-            program: "yt-dlp".into(),
-            code: None,
-            stderr: hint,
-        });
+        return Err(CoreError::Message(format!(
+            "下载结束但未找到本次任务的产物文件（输出目录内既有文件未被改动）。{}",
+            failure_detail(&outcome.stderr, &stdout_tail)
+        )));
     }
-    // 本次没有产生新文件（只有 yt-dlp 自报"已下载过"的既有文件）→ 不做后处理，
-    // 避免覆盖用户既有文件。判据必须锚在 `already_paths`：仅凭"没有 Merger/
-    // Destination 行"会把 `--print-to-file` 兜底找到的**新产物**误判成已存在，
-    // 从而悄悄跳过后处理。
-    let preexisting = merged_paths.is_empty()
-        && merged_paths.is_empty()
-        && dest_paths.is_empty()
-        && extracted_paths.is_empty()
-        && !already_paths.is_empty();
+    // 本次没有产生新文件（yt-dlp 自报"未真正下载/合并"）→ 不做后处理，避免原地
+    // 重编码覆盖用户既有文件。
+    let preexisting = !printed.is_empty() && printed.iter().all(|(_, fresh)| !*fresh);
     Ok(DownloadOutcome {
         output_paths,
         preexisting,
     })
+}
+
+/// `--print-to-file` 模板：最终路径 + yt-dlp 自己给出的"本次是否真的下载/合并过"。
+///
+/// `__real_download` 为 True 表示产物是本次新建（合并分支即使各分流早已存在、
+/// 只是现在才合并，也会置 True）；False / NA（单文件"已下载过"时该键不存在）
+/// 表示文件原本就在。用它判定比解析 "has already been downloaded" / Merger 行可靠。
+const PRINT_TEMPLATE: &str = "after_move:%(filepath)s|%(__real_download)s";
+
+/// 读取 `--print-to-file` 的结果：每行 `路径|是否本次新建`，只收仍存在的文件。
+fn read_print_file(path: &Path) -> Vec<(PathBuf, bool)> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    decode_text(&bytes)
+        .lines()
+        .filter_map(|l| {
+            // 路径里不会有 `|`（--windows-filenames），从右切一次最稳
+            let (p, fresh) = l.trim().rsplit_once('|')?;
+            let pb = PathBuf::from(p.trim());
+            pb.is_file().then_some((pb, fresh.trim() == "True"))
+        })
+        .collect()
+}
+
+/// 失败详情：stderr 为空时带上 stdout 末尾（yt-dlp 常把原因打在标准输出），
+/// 都不为空时也要有一句可读的交代，而不是只丢一个退出码。
+fn failure_detail(stderr: &str, tail: &std::collections::VecDeque<String>) -> String {
+    if !stderr.trim().is_empty() {
+        return stderr.to_string();
+    }
+    let tail = tail.iter().cloned().collect::<Vec<_>>().join("\n");
+    if tail.trim().is_empty() {
+        "yt-dlp 未输出错误信息".to_string()
+    } else {
+        format!("yt-dlp 未输出错误信息；最后输出：\n{tail}")
+    }
 }
 
 /// 后处理（DL-04 M1 基础版）：超画质上限降分辨率 + 音量归一化。
@@ -623,18 +548,23 @@ pub fn post_process(
         return Ok((input.to_path_buf(), meta.clone()));
     }
 
+    // 目标容器：视频统一 mp4；仅音频**跟随源扩展名**（mp3 下载仍出 mp3）。
+    // 旧实现固定出 .m4a：mp3 遇音量归一化会被改成 m4a，并丢掉内嵌封面。
+    let final_ext = if audio_only {
+        input
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_else(|| "m4a".to_string())
+    } else {
+        "mp4".to_string()
+    };
     std::fs::create_dir_all(work_dir)?;
-    let out = work_dir.join(format!(
-        "post-{}.{}",
-        uuid::Uuid::new_v4(),
-        if audio_only { "m4a" } else { "mp4" }
-    ));
-    // 宽高各自取偶（trunc */2*2）；短边超上限时等比缩小且不放大
+    let out = work_dir.join(format!("post-{}.{}", uuid::Uuid::new_v4(), final_ext));
+    // 宽高各自取偶（trunc */2*2）；短边超上限时等比缩小且不放大（与转码链路同一份系数）
     let vf = if need_downscale {
-        Some(format!(
-            "scale='trunc(iw*min(1,{}/min(iw,ih))/2)*2':'trunc(ih*min(1,{}/min(iw,ih))/2)*2'",
-            cfg.max_h, cfg.max_h
-        ))
+        let s = crate::transcode::scale_factor(0, cfg.max_h);
+        Some(format!("scale='trunc(iw*{s}/2)*2':'trunc(ih*{s}/2)*2'"))
     } else {
         None
     };
@@ -647,11 +577,16 @@ pub fn post_process(
         input.to_string_lossy().into_owned(),
     ];
     if audio_only {
-        // C4：纯音频产物只映射主音轨，不碰任何视频流参数（-map 0:v / -c:v /
-        // -vf / -movflags 等对无视频流的输入要么报错要么无意义）。音量增益由
-        // 后面的 -af volume 统一处理，输出 .m4a 承载 aac。
+        // C4：纯音频产物只映射主音轨 + 封面流（封面原样 copy），不碰 -vf 等视频参数
+        // （对无视频流的输入要么报错要么无意义）。音量增益由后面的 -af volume 统一处理。
         args.push("-map".into());
         args.push("0:a:0?".into());
+        if let Some(ci) = cover_idx {
+            args.push("-map".into());
+            args.push(format!("0:{ci}?"));
+            args.push("-c:v".into());
+            args.push("copy".into());
+        }
     } else {
         match (&vf, cover_idx) {
             // 主视频需要滤镜 + 存在封面流：简单滤镜 `-vf` 与第二条视频流的 `copy`
@@ -729,28 +664,41 @@ pub fn post_process(
         args.push(format!("volume={:.2}dB", gain));
         applied_gain = gain;
     }
-    args.push("-c:a".into());
-    // MP4 容器不支持 opus/vorbis/flac 等音频编码，源音轨不兼容（如 webm/opus）时
-    // `-c:a copy` 会让 ffmpeg 报 "codec not currently supported in container"，
-    // 而失败会被静默吞成"保留原文件"→ 降分辨率被悄悄跳过。按容器做兼容性判定，
-    // 不兼容则重编码 aac（与 transcode 链路同款口径）。
-    let mp4_audio_ok = matches!(
-        meta.acodec.as_deref(),
-        Some("aac" | "mp3" | "ac3" | "eac3" | "alac" | "mp2")
-    );
-    // 用实际增益判断：max_gain_db=0 时 need_gain 仍为 true，但 gain=0，
-    // 此时不应无谓地重编码音频（损失质量）。
-    if applied_gain > 0.0 || !mp4_audio_ok {
-        args.push("aac".into());
-        // 音频码率跟随源，clamp 64-192k（MediaMeta::audio_bitrate_kbps，bat 同款）
-        let abr = meta.audio_bitrate_kbps();
-        args.push("-b:a".into());
-        args.push(format!("{}k", abr));
+    if audio_only {
+        // 仅音频：增益必须重编码，编码器跟随目标容器；未施加增益时原样 copy
+        if applied_gain > 0.0 {
+            args.extend(audio_only_codec_args(&final_ext, meta.audio_bitrate_kbps()));
+        } else {
+            args.push("-c:a".into());
+            args.push("copy".into());
+        }
     } else {
-        args.push("copy".into());
+        args.push("-c:a".into());
+        // MP4 容器不支持 opus/vorbis/flac 等音频编码，源音轨不兼容（如 webm/opus）时
+        // `-c:a copy` 会让 ffmpeg 报 "codec not currently supported in container"，
+        // 而失败会被静默吞成"保留原文件"→ 降分辨率被悄悄跳过。按容器做兼容性判定，
+        // 不兼容则重编码 aac（与 transcode 链路同款口径）。
+        let mp4_audio_ok = matches!(
+            meta.acodec.as_deref(),
+            Some("aac" | "mp3" | "ac3" | "eac3" | "alac" | "mp2")
+        );
+        // 用实际增益判断：max_gain_db=0 时 need_gain 仍为 true，但 gain=0，
+        // 此时不应无谓地重编码音频（损失质量）。
+        if applied_gain > 0.0 || !mp4_audio_ok {
+            args.push("aac".into());
+            // 音频码率跟随源，clamp 64-192k（MediaMeta::audio_bitrate_kbps，bat 同款）
+            let abr = meta.audio_bitrate_kbps();
+            args.push("-b:a".into());
+            args.push(format!("{}k", abr));
+        } else {
+            args.push("copy".into());
+        }
     }
-    args.push("-movflags".into());
-    args.push("+faststart".into());
+    // `-movflags` 只属于 mp4/mov 系列封装，其它容器传了会直接报未知选项
+    if matches!(final_ext.as_str(), "mp4" | "m4a" | "mov") {
+        args.push("-movflags".into());
+        args.push("+faststart".into());
+    }
     // 进度走 stdout（与转码链路同口径），日志压到 error 级。
     // 默认 info 级会持续向 stderr 写进度行：管道缓冲区（各平台 64KiB 量级）写满后
     // 子进程阻塞在 write 上，父进程若只 try_wait 而不排空管道，就会无限等下去
@@ -801,11 +749,10 @@ pub fn post_process(
             final_meta.audio_volume.max_volume_db = Some((v + applied_gain).min(0.0));
         }
     }
-    let final_ext = if audio_only { "m4a" } else { "mp4" };
     let same_ext = input
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case(final_ext))
+        .map(|e| e.eq_ignore_ascii_case(&final_ext))
         .unwrap_or(false);
     if same_ext {
         // temp 与输出目录可能跨盘：先复制到同目录的唯一暂存名，再原子替换原文件。
@@ -841,7 +788,7 @@ pub fn post_process(
     let final_path = match crate::paths::unique_output_path(
         out_dir,
         &base,
-        final_ext,
+        &final_ext,
         &general.collision_policy,
     ) {
         Ok(path) => path,
@@ -873,6 +820,25 @@ pub fn post_process(
         ));
     }
     Ok((final_path, final_meta))
+}
+
+/// 仅音频后处理的音频编码参数：编码器跟随目标容器（施加增益时必须重编码）。
+///
+/// 码率跟随源（clamp 64-192k，`MediaMeta::audio_bitrate_kbps`）；无损/PCM 不吃码率参数。
+fn audio_only_codec_args(ext: &str, abr_kbps: u32) -> Vec<String> {
+    let codec = match ext {
+        "mp3" => "libmp3lame",
+        "flac" => "flac",
+        "wav" => "pcm_s16le",
+        "opus" | "ogg" => "libopus",
+        _ => "aac",
+    };
+    let mut args = vec!["-c:a".to_string(), codec.to_string()];
+    if !matches!(codec, "flac" | "pcm_s16le") {
+        args.push("-b:a".into());
+        args.push(format!("{abr_kbps}k"));
+    }
+    args
 }
 
 fn copy_cancellable(src: &Path, dst: &Path, cancel: &Arc<AtomicBool>) -> Result<u64> {
@@ -1050,6 +1016,7 @@ mod tests {
         assert!(joined.contains("--embed-thumbnail"));
         assert!(joined.contains("--no-playlist"));
         assert!(joined.contains("--newline"));
+        assert!(joined.contains("--progress-template download:@P|%(progress.status)s"));
         assert!(joined.ends_with("https://example.com/v"));
         // --ignore-errors 会让失败仍以 0 退出，不能加（否则失败被当成功）
         assert!(!joined.contains("--ignore-errors"), "{}", joined);
@@ -1099,31 +1066,6 @@ mod tests {
             "{}",
             joined
         );
-    }
-
-    #[test]
-    fn parse_merger_line_extracts_final_path() {
-        let p = parse_merger_path("[Merger] Merging formats into \"D:/videos/标题 [abc].mp4\"")
-            .unwrap();
-        assert_eq!(p, PathBuf::from("D:/videos/标题 [abc].mp4"));
-        // 非合并行不误判
-        assert!(parse_merger_path("[download] Destination: a.mp4").is_none());
-        assert!(parse_merger_path("[Merger] Merging formats into ").is_none());
-        assert!(parse_merger_path("").is_none());
-    }
-
-    #[test]
-    fn parse_already_downloaded_line() {
-        let p = parse_already_downloaded_path(
-            "[download] D:/videos/标题 [abc].mp4 has already been downloaded",
-        )
-        .unwrap();
-        assert_eq!(p, PathBuf::from("D:/videos/标题 [abc].mp4"));
-        assert!(parse_already_downloaded_path("[download] Destination: a.mp4").is_none());
-        assert!(parse_already_downloaded_path("[Merger] Merging formats into \"a.mp4\"").is_none());
-        assert!(parse_already_downloaded_path("").is_none());
-        // 空路径不算命中
-        assert!(parse_already_downloaded_path("[download]  has already been downloaded").is_none());
     }
 
     #[test]
@@ -1188,51 +1130,80 @@ mod tests {
     }
 
     #[test]
-    fn parse_progress_full_line() {
-        // 以下都是 yt-dlp 2026.08.19 的**真实输出**（列对齐，数字字段带前导空格）。
-        // 旧实现把正则写成 `of `（单个空格）→ 全部失配 → 进度恒为 0%。
-        let p = parse_progress_line("[download]  45.2% of    2.72MiB at   1.02MiB/s ETA 00:02")
-            .unwrap();
+    fn parse_progress_template_line() {
+        // `--progress-template` 实测输出：字段是 yt-dlp 格式化好的字符串（带对齐空格）
+        let p = parse_progress_line("@P|downloading| 45.2%|  1.02MiB/s|00:02").unwrap();
         assert!((p.percent - 45.2).abs() < 0.01);
         assert_eq!(p.speed.as_deref(), Some("1.02MiB/s"));
         assert_eq!(p.eta.as_deref(), Some("00:02"));
+        assert!(p.file.is_none());
 
-        // 首行：speed 与 ETA 都是 Unknown → 走无 ETA 的 PLAIN 分支
-        let p = parse_progress_line("[download]   0.0% of    2.72MiB at  Unknown B/s ETA Unknown")
-            .unwrap();
+        // 首行：速度/ETA 都是 Unknown → 不给值，百分比照常
+        let p = parse_progress_line("@P|downloading|  0.0%|Unknown B/s|Unknown").unwrap();
         assert_eq!(p.percent, 0.0);
-        assert!(p.speed.is_none());
+        assert!(p.speed.is_none() && p.eta.is_none());
 
-        // 完成行：百分比无小数、用 `in <耗时>` 而非 ETA
-        let p = parse_progress_line("[download] 100% of    2.72MiB in 00:00:03 at 885.98KiB/s")
-            .unwrap();
-        assert_eq!(p.percent, 100.0);
-        assert!(p.speed.is_none());
+        // ETA 超过 1 小时是 H:MM:SS，原样透传
+        let p = parse_progress_line("@P|downloading| 12.3%|  1.23MiB/s|1:23:45").unwrap();
+        assert_eq!(p.eta.as_deref(), Some("1:23:45"));
 
-        // 并发/分片下载时总量是估算值，带 `~` 前缀
-        let p =
-            parse_progress_line("[download]  12.3% of ~123.45MiB at  1.23MiB/s ETA 00:12").unwrap();
-        assert!((p.percent - 12.3).abs() < 0.01);
+        // finished 行在后处理之前发出，不采信（否则"100% → 失败"）
+        assert!(parse_progress_line("@P|finished|100.0%|885.98KiB/s|NA").is_none());
+        // 总量未知：百分比是 N/A，解析不出数字就不更新进度
+        assert!(parse_progress_line("@P|downloading|  N/A%|Unknown B/s|Unknown").is_none());
     }
 
     #[test]
     fn parse_progress_destination() {
         let p = parse_progress_line("[download] Destination: D:/videos/测试视频.mp4").unwrap();
         assert_eq!(p.file.as_deref(), Some("D:/videos/测试视频.mp4"));
-    }
-
-    #[test]
-    fn parse_progress_plain_percent() {
-        let p = parse_progress_line("[download] 100.0% of 35.6MiB").unwrap();
-        assert_eq!(p.percent, 100.0);
-        assert!(p.speed.is_none());
+        assert_eq!(p.percent, 0.0);
     }
 
     #[test]
     fn parse_progress_ignores_other_lines() {
         assert!(parse_progress_line("[youtube] abc: Downloading webpage").is_none());
-        assert!(parse_progress_line("Merging formats into ...").is_none());
+        assert!(parse_progress_line("[Merger] Merging formats into \"a.mp4\"").is_none());
+        assert!(parse_progress_line("[download] a.mp4 has already been downloaded").is_none());
         assert!(parse_progress_line("").is_none());
+    }
+
+    #[test]
+    fn read_print_file_keeps_existing_paths_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.mp4");
+        std::fs::write(&real, b"x").unwrap();
+        let list = dir.path().join("print.txt");
+        // yt-dlp 在 Windows 下用 os.linesep 追加写入（CRLF），两种换行都要认；
+        // 第二行是已删除的文件，第三行是"已下载过"（__real_download=NA）
+        std::fs::write(
+            &list,
+            format!(
+                "{}|True\r\n{}|False\n{}|NA\n",
+                real.display(),
+                dir.path().join("gone.mp4").display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_print_file(&list),
+            vec![(real.clone(), true), (real, false)]
+        );
+        assert!(read_print_file(&dir.path().join("不存在.txt")).is_empty());
+    }
+
+    #[test]
+    fn audio_only_codec_follows_container() {
+        assert_eq!(
+            audio_only_codec_args("mp3", 128),
+            vec!["-c:a", "libmp3lame", "-b:a", "128k"]
+        );
+        assert_eq!(audio_only_codec_args("flac", 128), vec!["-c:a", "flac"]);
+        assert_eq!(
+            audio_only_codec_args("m4a", 192),
+            vec!["-c:a", "aac", "-b:a", "192k"]
+        );
     }
 
     #[test]
@@ -1243,18 +1214,6 @@ mod tests {
         assert!(is_media_file(Path::new("a.mp3")));
         assert!(is_media_file(Path::new("a.m4a")));
         assert!(!is_media_file(Path::new("a.jpg")));
-    }
-
-    #[test]
-    fn parse_extract_audio_destination() {
-        let p =
-            parse_extract_audio_path("[ExtractAudio] Destination: D:/videos/测试音频.mp3").unwrap();
-        assert_eq!(p, PathBuf::from("D:/videos/测试音频.mp3"));
-        assert_eq!(
-            parse_extract_audio_path("[ExtractAudio] Destination: "),
-            None
-        );
-        assert_eq!(parse_extract_audio_path("[download] 1.0% of 1MiB"), None);
     }
 
     #[test]
@@ -1272,13 +1231,13 @@ mod tests {
 
         // started 取"未来 1 小时"：目录里所有文件都早于它，一律按非本次产物处理
         let started = std::time::SystemTime::now() + Duration::from_secs(3600);
-        cleanup_task_outputs(&[], std::slice::from_ref(&dest), &[], started, true);
+        cleanup_task_outputs(std::slice::from_ref(&dest), started, true);
         assert!(dest.exists(), "早于任务开始的正式产物不应被删除");
         assert!(part.exists(), "早于任务开始的 .part 不应被删除");
 
         // started 取"过去 1 小时"：目录里的文件都是任务期间新写的，全部清理
         let started = std::time::SystemTime::now() - Duration::from_secs(3600);
-        cleanup_task_outputs(&[], std::slice::from_ref(&dest), &[], started, true);
+        cleanup_task_outputs(std::slice::from_ref(&dest), started, true);
         assert!(!dest.exists(), "本任务的正式产物应被清理");
         assert!(!part.exists(), "本任务时间窗内的 .part 应被清理");
     }

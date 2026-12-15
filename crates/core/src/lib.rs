@@ -41,9 +41,12 @@ pub enum CoreError {
     ConfigCorrupt(String),
     #[error("任务已取消")]
     Cancelled,
+    /// 业务层的失败说明（已经组织成人话，直接展示）。
+    #[error("{0}")]
+    Message(String),
     #[error("进程执行超时（{program}，超过 {secs} 秒被终止）")]
     Timeout { program: String, secs: u64 },
-    #[error("进程执行失败 ({program}): code={code:?} stderr={stderr}")]
+    #[error("{}", process_failure_message(program, *code, stderr))]
     ProcessFailed {
         program: String,
         code: Option<i32>,
@@ -52,3 +55,54 @@ pub enum CoreError {
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
+
+/// 子进程失败的用户可读描述：不暴露 `Some(7)` 这类 Rust 调试形态。
+///
+/// 错误输出为空时不再留一个空洞的 `stderr=`，而是明确告诉用户去哪儿看
+/// （条目日志里有完整命令行与上下文）；有输出时原样附上，避免二次猜测。
+fn process_failure_message(program: &str, code: Option<i32>, stderr: &str) -> String {
+    let code_txt = match code {
+        Some(c) => format!("退出码 {c}"),
+        None => "未取得退出码".to_string(),
+    };
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        format!(
+            "进程执行失败（{program}，{code_txt}）：程序未输出错误信息，请查看该条目的日志（含完整命令行与上下文输出）"
+        )
+    } else {
+        // 极端情况下 stderr 可能是几十 MB 的日志，截断避免把历史记录撑爆
+        let capped: String = detail.chars().take(4000).collect();
+        format!("进程执行失败（{program}，{code_txt}）：{capped}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_failure_message_never_shows_some() {
+        let e = CoreError::ProcessFailed {
+            program: "yt-dlp".into(),
+            code: Some(7),
+            stderr: String::new(),
+        };
+        let s = e.to_string();
+        assert!(s.contains("退出码 7"), "{s}");
+        assert!(!s.contains("Some("), "{s}");
+        assert!(s.contains("日志"), "{s}");
+    }
+
+    #[test]
+    fn process_failure_message_keeps_stderr() {
+        let e = CoreError::ProcessFailed {
+            program: "yt-dlp".into(),
+            code: Some(1),
+            stderr: "ERROR: Video unavailable".into(),
+        };
+        let s = e.to_string();
+        assert!(s.contains("ERROR: Video unavailable"), "{s}");
+        assert!(s.contains("退出码 1"), "{s}");
+    }
+}

@@ -171,6 +171,15 @@ pub fn run() {
                     ),
                 );
             }
+            // Cookie 库按注册域归一：把旧版按精确 host 存下的多份文件
+            // （www.youtube.com / m.youtube.com / youtu.be …）并成一份。
+            // 必须赶在任何解析/下载之前做，否则任务仍会按旧文件名找不到 cookie。
+            let cookie_store = ytdlp_core::cookies::CookieStore::new(state.paths.cookies_dir());
+            match cookie_store.migrate_legacy() {
+                Ok(0) => {}
+                Ok(n) => ytdlp_core::log::info(format!("Cookie 库归一：合并 {n} 个站点")),
+                Err(e) => ytdlp_core::log::warn(format!("Cookie 库归并失败（按原文件继续）：{e}")),
+            }
             // 主窗口延迟创建（conf 中 create=false）：显式把 WebView2 用户数据目录
             // 指到 exe 同级 webview/，避免内核缓存/HTTP 缓存默认落到
             // %LOCALAPPDATA%\<identifier> 造成 EXE 之外残留（便携模式零外部残留）。

@@ -871,7 +871,7 @@ function renderSetPage(){
       LOGIN_SITES.map(x=>'<button class="btn sm" data-login-host="'+x.host+'">'+x.label+'</button>').join('')+
       '<button class="btn sm" id="btnCustomLogin">自定义…</button>'+
       '</div></div></div>'+
-      '<div class="set-hd">站点 Cookie（存储于 &lt;exe 同级&gt;\\config\\cookies\\，按 HOST 分文件，含 HttpOnly）</div>'+
+      '<div class="set-hd">站点 Cookie（存储于 &lt;exe 同级&gt;\\config\\cookies\\，按注册域分文件：youtube.com / x.com，含 HttpOnly）</div>'+
       '<div class="set-row"><div class="v grow"><div class="site-list" id="cookieList"><div class="site-loading">加载中…</div></div></div></div>'+
       '<div class="set-row"><div class="k">说明<small>未登录也能解析的站点（如 B 站低码率）用上面的内置登录换高清晰度</small></div><div class="v"><button class="btn sm" data-act="refresh-cookie">刷新</button></div></div>';
   } else if(curPage==='download'){

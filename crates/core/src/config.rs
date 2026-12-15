@@ -8,12 +8,13 @@ use serde::{Deserialize, Serialize};
 use crate::paths::{atomic_write_json, corrupt_backup_path};
 use crate::{CoreError, Result};
 
-/// 默认 User-Agent（Chrome 稳定版，减少 bot 检测）。
+/// 默认 User-Agent（Edge 稳定版，减少 bot 检测）。
 pub const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
 
 /// 默认 Accept-Language（中文优先，兼容 YouTube/B 站等站点的地区检测）。
-pub const DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
+pub const DEFAULT_ACCEPT_LANGUAGE: &str =
+    "zh-CN,zh;q=0.9,en;q=0.8,en-US;q=0.7,ar-SA;q=0.6,ar;q=0.5,ja-JP;q=0.4,ja;q=0.3";
 
 /// 下载段（§3.6 下载分组 + §7.2）。
 ///

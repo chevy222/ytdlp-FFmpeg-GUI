@@ -261,11 +261,9 @@ pub(super) fn run_download_task(
                 &app,
                 &id,
                 &cancel,
-                Err(CoreError::ProcessFailed {
-                    program: "yt-dlp".into(),
-                    code: None,
-                    stderr: "同名产物已存在，无法确认属于当前视频；请改用带 ID 的文件名模板或移走既有文件".into(),
-                }),
+                Err(CoreError::Message(
+                    "同名产物已存在，无法确认属于当前视频；请改用带 ID 的文件名模板或移走既有文件".into(),
+                )),
             );
             return;
         }
