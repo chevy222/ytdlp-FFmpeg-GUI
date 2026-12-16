@@ -126,18 +126,20 @@ pub fn output_path(params: &MergeParams) -> Result<PathBuf> {
     )
 }
 
-/// 模式 A：concat demuxer 零重编码直拼。
-#[allow(clippy::too_many_arguments)]
-fn concat_copy(
-    resolver: &ToolResolver,
+/// 模式 A 直拼参数（纯函数，单测覆盖流映射）。
+///
+/// 必须显式 `-map`：ffmpeg 自动选流按"视频取分辨率最高、音频取声道最多"，
+/// 内嵌封面（attached_pic，也是视频流）常比主视频大，会被当成主视频选走；
+/// 多音轨也会被挑走声道最多的那条。显式映射与其它链路同一口径：主视频 + 首条音轨。
+fn concat_copy_args(
     list_file: &Path,
     out: &Path,
     container: &str,
-    cancel: &Arc<AtomicBool>,
-    duration: f64,
-    on_progress: &mut dyn FnMut(f32),
-    on_log: &mut dyn FnMut(String),
-) -> Result<()> {
+    main_idx: Option<u32>,
+) -> Vec<String> {
+    let main_map = main_idx
+        .map(|i| format!("0:{i}?"))
+        .unwrap_or_else(|| "0:v:0?".into());
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-f".into(),
@@ -146,6 +148,10 @@ fn concat_copy(
         "0".into(),
         "-i".into(),
         list_file.to_string_lossy().into_owned(),
+        "-map".into(),
+        main_map,
+        "-map".into(),
+        "0:a:0?".into(),
         "-c".into(),
         "copy".into(),
         "-map_metadata".into(),
@@ -162,7 +168,23 @@ fn concat_copy(
     args.push("-loglevel".into());
     args.push("error".into());
     args.push(out.to_string_lossy().into_owned());
+    args
+}
 
+/// 模式 A：concat demuxer 零重编码直拼。
+#[allow(clippy::too_many_arguments)]
+fn concat_copy(
+    resolver: &ToolResolver,
+    list_file: &Path,
+    out: &Path,
+    container: &str,
+    main_idx: Option<u32>,
+    cancel: &Arc<AtomicBool>,
+    duration: f64,
+    on_progress: &mut dyn FnMut(f32),
+    on_log: &mut dyn FnMut(String),
+) -> Result<()> {
+    let args = concat_copy_args(list_file, out, container, main_idx);
     on_log("参数一致，直拼（零重编码）…".into());
     run_piped_progress(resolver, args, out, cancel, duration, on_progress, on_log)
 }
@@ -206,8 +228,10 @@ fn transcode_segment(
         .unwrap_or_else(|| "0:v:0".into());
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
-        // 旋转由条目 rot_angle 单一来源（§11.13）：禁用 ffmpeg autorotate，
-        // 避免源文件 rotate 标签叠加手动旋转造成双重旋转
+        // 合并没有手动旋转入口：禁用 autorotate，画面保持编码方向（尺寸与画布一致），
+        // 源 display matrix 侧数据由 ffmpeg 原样带到段产物，播放器仍按原方向显示。
+        // 注意 `-metadata:s:v rotate=0` 清不掉旋转（mov 封装只认 display matrix），
+        // 添加 `-display_rotation 0` 反而会让带旋转标记的源（手机竖拍）横躺。
         "-noautorotate".into(),
         "-i".into(),
         input.to_string_lossy().into_owned(),
@@ -252,9 +276,6 @@ fn transcode_segment(
     }
     args.push("-map_metadata".into());
     args.push("0".into());
-    // 清掉源 rotate 标签（-noautorotate 已禁自动旋转，标签残留会让播放器再转一次）
-    args.push("-metadata:s:v:0".into());
-    args.push("rotate=0".into());
     // 中间段恒为 mp4，且随后会被 concat 直拼成最终产物（最终产物在 concat_copy 里
     // 按容器加 +faststart）。段上加 faststart 只是让中间文件白写一次 moov 重排，故不加。
     args.push("-y".into());
@@ -341,6 +362,8 @@ fn run_merge_inner(
             &list,
             out,
             &params.container,
+            // concat demuxer 的流布局取自首文件：按首段探测到的主视频绝对索引映射
+            metas.first().and_then(|m| m.video_stream_index),
             cancel,
             total,
             on_progress,
@@ -394,7 +417,7 @@ fn merge_unified(
             .map(|f| format!("，{f:.2}fps"))
             .unwrap_or_default()
     ));
-    // 多音轨提示：模式 B 的 transcode_segment 固定 `-map 0:a:0?`（只保留主音轨），
+    // 多音轨提示：直拼与统一转码都固定只保留首条音轨（`-map 0:a:0?`），
     // 与下载后处理 / 转码链路同属"静默丢数据"场景——那两处都有日志，这里不能漏。
     let multi_track = metas
         .iter()
@@ -402,7 +425,7 @@ fn merge_unified(
         .count();
     if multi_track > 0 {
         on_log(format!(
-            "统一转码只保留各段主音轨：{multi_track}/{} 段源含多音轨（其余音轨不进入产物）",
+            "合并只保留各段主音轨：{multi_track}/{} 段源含多音轨（其余音轨不进入产物）",
             metas.len()
         ));
     }
@@ -437,11 +460,13 @@ fn merge_unified(
     let list = tmp.join("list.txt");
     write_concat_list(&list, &segs)?;
     let mut prog = |pct: f32| on_progress(85.0 + pct * 0.01 * 15.0);
+    // 段产物布局固定：绝对索引 0 = 主视频、1 = 主音轨
     concat_copy(
         resolver,
         &list,
         out,
         &params.container,
+        Some(0),
         cancel,
         seg_total,
         &mut prog,
@@ -492,6 +517,18 @@ pub fn run_merge(
         metas.push(m);
     }
     let total = total_duration(&metas);
+    // 多音轨提示：直拼与统一转码都固定只保留首条音轨（`-map 0:a:0?`），
+    // 与下载后处理 / 转码链路同属"静默丢数据"场景——那两处都有日志，这里不能漏。
+    let multi_track = metas
+        .iter()
+        .filter(|m| m.audio_tracks.unwrap_or(0) > 1)
+        .count();
+    if multi_track > 0 {
+        on_log(format!(
+            "合并只保留各段主音轨：{multi_track}/{} 段源含多音轨（其余音轨不进入产物）",
+            metas.len()
+        ));
+    }
     let same = same_parameters(&metas);
     if !same {
         on_log("输入参数不一致（编码/分辨率/帧率/音频/采样率），按统一模式处理".into());
@@ -968,6 +1005,19 @@ mod tests {
         assert!(joined.contains("-metadata:s:t mimetype=image/jpeg"), "{joined}");
         assert!(!joined.contains("-map 1:"), "{joined}");
         assert!(!joined.contains("faststart"), "{joined}");
+    }
+
+    #[test]
+    fn concat_copy_args_explicitly_maps_main_video_and_first_audio() {
+        let a = concat_copy_args(Path::new("list.txt"), Path::new("out.mp4"), "mp4", Some(2));
+        let j = a.join(" ");
+        assert!(j.contains("-map 0:2? -map 0:a:0? -c copy"), "{j}");
+        assert!(j.contains("-movflags +faststart"), "{j}");
+        // 未知主视频索引时兜底首条视频流；仍只映射首条音轨
+        let b = concat_copy_args(Path::new("l.txt"), Path::new("o.mkv"), "mkv", None);
+        let jb = b.join(" ");
+        assert!(jb.contains("-map 0:v:0? -map 0:a:0?"), "{jb}");
+        assert!(!jb.contains("faststart"), "{jb}");
     }
 
     #[test]

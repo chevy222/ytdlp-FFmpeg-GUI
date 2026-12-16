@@ -860,7 +860,7 @@ fn copy_cancellable(src: &Path, dst: &Path, cancel: &Arc<AtomicBool>) -> Result<
     }
 }
 
-/// 产物校验：ffprobe 能解析且存在主流（视频产物查 v:0，纯音频产物查 a:0）。
+/// 产物校验：ffprobe 能解析且存在主流（视频产物查首条非封面视频流 `V:0`，纯音频产物查 `a:0`）。
 fn verify_media(
     resolver: &ToolResolver,
     path: &Path,
@@ -868,7 +868,7 @@ fn verify_media(
     on_log: &mut dyn FnMut(String),
 ) -> bool {
     let p = path.to_string_lossy().into_owned();
-    let stream = if audio_only { "a:0" } else { "v:0" };
+    let stream = if audio_only { "a:0" } else { "V:0" };
     let args: Vec<&str> = vec![
         "-v",
         "error",

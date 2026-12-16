@@ -91,9 +91,20 @@ pub fn extract_thumb(
             .map(|s| s.to_string())
             .chain(std::iter::once(src.to_string_lossy().into_owned()))
             .chain(
-                ["-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "3"]
-                    .iter()
-                    .map(|s| s.to_string()),
+                // `V` 只匹配非 attached_pic 的视频流：自动选流会挑分辨率最高的流，
+                // 内嵌封面常比主视频大，可能把封面当视频抽出来
+                [
+                    "-map",
+                    "0:V:0?",
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=360:-2",
+                    "-q:v",
+                    "3",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
             )
             .chain(std::iter::once(dest.to_string_lossy().into_owned()))
             .collect();

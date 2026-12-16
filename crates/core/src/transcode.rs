@@ -500,14 +500,14 @@ pub fn build_args_for_tier(
 
     // —— 流定位 ——
     // 封面流（attached_pic）可能排在主视频前（yt-dlp 常见），绝对索引必须指向
-    // 真正的主视频；探测不到封面流（MKV 附件型）时回退 `0:t?` + `-c:t copy`。
+    // 真正的主视频。MKV 的图片型封面附件也会被 demuxer 报成 attached_pic 视频流，
+    // 走同一路；其余附件（字体等）mp4 收不下，不能映射（`-map 0:t?` 会让转码失败）。
     let main_idx = meta.video_stream_index;
     let cover_idx = if params.keep_cover {
         meta.cover_stream_index
     } else {
         None
     };
-    let map_attachments = params.keep_cover && cover_idx.is_none();
     let main_label = main_idx
         .map(|i| format!("0:{i}"))
         .unwrap_or_else(|| "0:v:0".into());
@@ -638,10 +638,6 @@ pub fn build_args_for_tier(
             }
         }
     }
-    if map_attachments {
-        args.push("-map".into());
-        args.push("0:t?".into());
-    }
 
     // —— 编码器 / 封面编码 / 音频 ——
     args.push("-c:v:0".into());
@@ -725,10 +721,6 @@ pub fn build_args_for_tier(
         let abr = meta.audio_bitrate_kbps();
         args.push("-b:a".into());
         args.push(format!("{}k", abr));
-    }
-    if map_attachments {
-        args.push("-c:t".into());
-        args.push("copy".into());
     }
     args.push("-map_metadata".into());
     args.push("0".into());
@@ -1258,16 +1250,18 @@ mod tests {
     }
 
     #[test]
-    fn build_args_falls_back_to_attachments_without_cover_index() {
-        // 探测不到封面流（如 MKV 附件型封面）→ 回退 0:t? + -c:t copy
+    fn build_args_without_cover_index_does_not_map_attachments() {
+        // 探测不到封面流（如 MKV 带字体附件）时不映射附件：转码产物恒为 mp4，
+        // ttf 等附件 mp4 封装报 "codec not currently supported in container"，
+        // `-map 0:t?` 会让无封面源的转码整单失败
         let meta = MediaMeta {
             video_stream_index: Some(0),
             ..Default::default()
         };
         let args = build_args(&mk(), &meta);
         let joined = args.join(" ");
-        assert!(joined.contains("-map 0:t?"), "{}", joined);
-        assert!(joined.contains("-c:t copy"), "{}", joined);
+        assert!(!joined.contains("-map 0:t?"), "{}", joined);
+        assert!(!joined.contains("-c:t"), "{}", joined);
     }
 
     #[test]
